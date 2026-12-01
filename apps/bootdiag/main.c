@@ -190,20 +190,35 @@ void main(uint64_t dtb)
 	fb_color(C_GREEN);
 	fb_puts("\nSECONDARY CORES (PSCI CPU_ON, THEN CPU_OFF)\n");
 	fb_color(C_WHITE);
+	/*
+	 * 2026-12-01 first run: cpu7 gave no answer within 200 ms while cpu6 (same cluster) had just called CPU_OFF.
+	 * Now: one core at a time (wait until PSCI AFFINITY_INFO says OFF before the next CPU_ON), 2 s answer timeout,
+	 * and the PSCI state of any core that does not answer.
+	 */
+	uint64_t ms = tick_hz() / 1000;
 	for (unsigned i = 1; i < 8; i++) {
-		int64_t r = smc4(PSCI_CPU_ON, (uint64_t)i << 8, (uint64_t)secondary_entry, i);
+		uint64_t target = (uint64_t)i << 8;
+		int64_t before = smc4(PSCI_AFFINITY_INFO, target, 0, 0);
 		uint64_t t0 = ticks();
-		while (r == 0 && !mbox[i].state && ticks() - t0 < tick_hz() / 5)
+		int64_t r = smc4(PSCI_CPU_ON, target, (uint64_t)secondary_entry, i);
+		while (r == 0 && !mbox[i].state && ticks() - t0 < 2000 * ms)
 			;
+		uint64_t t_up = ticks() - t0;
 		if (r != 0) {
-			kprintf("CPU%u CPU_ON FAILED %ld\n", i, r);
-		} else if (!mbox[i].state) {
-			kprintf("CPU%u NO ANSWER IN 200 MS\n", i);
-		} else {
-			kprintf("CPU%u MPIDR %lx %s\n", i, mbox[i].mpidr, core_name(mbox[i].midr));
-			kprintf("     MIDR %lx EL%lu %u MHZ\n", mbox[i].midr, mbox[i].el,
-				mhz(mbox[i].cycles, mbox[i].span));
+			kprintf("CPU%u CPU_ON FAILED %ld (STATE BEFORE %ld)\n", i, r, before);
+			continue;
 		}
+		if (!mbox[i].state) {
+			kprintf("CPU%u NO ANSWER IN 2 S, PSCI STATE %ld\n", i, smc4(PSCI_AFFINITY_INFO, target, 0, 0));
+			continue;
+		}
+		uint64_t t1 = ticks();
+		int64_t st;
+		while ((st = smc4(PSCI_AFFINITY_INFO, target, 0, 0)) != 1 && ticks() - t1 < 500 * ms)
+			;
+		kprintf("CPU%u %s %u MHZ\n", i, core_name(mbox[i].midr), mhz(mbox[i].cycles, mbox[i].span));
+		kprintf("  MIDR %lx MP %lx UP %lu MS %s\n", mbox[i].midr, mbox[i].mpidr, t_up / ms,
+			st == 1 ? "OFF OK" : "NOT OFF");
 	}
 
 	fb_color(C_GREEN);

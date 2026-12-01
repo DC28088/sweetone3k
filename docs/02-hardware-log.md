@@ -20,6 +20,54 @@ Dated results of tests on real hardware. Labels as in the audit: **OBSERVED** (s
   - UNKNOWN: why the reset came at ~70 s rather than 120 s. Possibilities: a timing estimate, an exception (it would
     have shown red text), or a watchdog. To check with the next boot.
 
+## 2026-12-01: M3 `bootdiag` second boot (commit `41082b9`), values from the screen photo
+
+Image `c5f5436c…` (build id `41082b9`), `fastboot boot`; it ran to the end and stayed on screen (no exception, no
+reset). All values OBSERVED (photo of the panel; the white vertical line on it is the panel line ios-sweet's notes
+call "the crack line", not our output).
+
+| Item | Value |
+| --- | --- |
+| Entry | **EL1**, `SCTLR_EL1 0x00c00808` (MMU, D-cache and I-cache off); image loaded at **`0x80080000`**, FDT at `0x853fd000` |
+| cpu0 | `MIDR 0x51df805e` = Qualcomm Kryo Silver (Cortex-A55 based), `MPIDR 0x81000000` (MT bit set, core number in Aff1), `REVIDR 0xf` |
+| Features | `ID_AA64PFR0 0x11112222` (AArch64 + AArch32 at EL0-3, FP and AdvSIMD with FP16, GICv3 system registers, RAS); `ID_AA64ISAR0 0x100010211120` (AES+PMULL, SHA1, SHA2, CRC32, LSE atomics, RDM, **dot product**); `ID_AA64MMFR0 0x101122` |
+| Timer | `CNTFRQ 19200000`; uptime counter 413 s at the time (counts from power-on, not from our entry) |
+| PSCI / SMCCC | PSCI **1.1** (`arm,psci-1.0` compatible, method `smc`); SMCCC **1.1** (0x10001); `PSCI_FEATURES(CPU_ON)` = 0 (supported); `SYSTEM_RESET2` = −1 (**not supported**) |
+| FDT | 551,716 bytes, version 17, model "sweet", 8 CPU nodes `arm,armv8` (reg 0x0…0x700), PSCI node, walk complete |
+| Memory | `0x80000000 + 0x80000000` and `0x1_0000_0000 + 0xfcc00000` |
+| Reserved | `pil_adsp_region@95700000` = `0x95700000 + 0x2600000`; `cont_splash_region@9c000000` = `0x9c000000 + 0x1700000` |
+| Chosen | initrd `0x855fe000`-`0x855fe032` (our 50-byte empty ramdisk); bootargs 834 bytes (not shown) |
+| **cpu0-5** | Kryo Silver, **1497 MHz** each (PMU cycle counter over 10 ms; ~1497.6 MHz OSM row, below the 1804.8 MHz top row) |
+| **cpu6** | `MIDR 0x51df804e` = **Kryo Gold (Cortex-A76 based)**, `MPIDR 0x81000600`, **299 MHz**: ABL leaves the gold cluster at its lowest clock |
+| **cpu7** | `CPU_ON` returned 0, but **no answer within 200 ms** |
+| PMU | The EL1 cycle counter works (no trap from the hypervisor) |
+
+Consequences:
+- The A76 must be clocked up by us (OSM PERF_STATE for the gold domain, as ios-sweet does in 0126/0247) before any
+  audio work: 299 MHz would leave ~8× less headroom than the upstream A2-Full figures assume.
+- The image is not loaded in the upper bank. Fine for diagnostics; the audio runtime moves itself or its arenas to
+  `0x1_0000_0000+` as planned.
+- cpu7: INFERENCE (unverified): CPU_ON was issued while cpu6, in the same cluster, was still in CPU_OFF. The next
+  bootdiag starts cores one at a time (waits for AFFINITY_INFO = OFF), waits 2 s, and prints the PSCI state of a core
+  that does not answer.
+
+## 2026-12-01: M3 `bootdiag` third boot (`41082b9-dirty`: one core at a time, cpu7 diagnosis)
+
+Image `13bbe51c…`. OBSERVED (screen photo): all values as in the second boot, plus:
+
+| Core | Result |
+| --- | --- |
+| cpu1-5 | Kryo Silver, 1497 MHz, answered within 10 ms (= the 10 ms cycle measurement), AFFINITY_INFO = OFF after CPU_OFF |
+| cpu6 | Kryo Gold, 299 MHz, answered in 11 ms, OFF after CPU_OFF |
+| **cpu7** | `CPU_ON` = 0 but **no answer in 2 s**; PSCI `AFFINITY_INFO` = **2 (ON_PENDING)**: the secure firmware accepted the request, but the core never reached our entry point |
+
+- Ruled out: cpu7 being started while cpu6 was still turning off (cpu6 was OFF this time).
+- ios-sweet's XNU started all eight cores with the same PSCI CPU_ON and target `0x700` ("SWEET CPU: 8/8") but never
+  turned a core off: its cores stayed on, and cpu6 was still running when cpu7 started. INFERENCE (unverified):
+  starting cpu7 after the gold cluster's only running core has turned off fails (a cluster power-down/up path in
+  the secure firmware). Next test: start cpu7 **first**, and keep every core parked in `wfe` instead of CPU_OFF (the
+  runtime's real mode).
+
 ## 2026-12-01: guitar plug (AB13X) on the development PC
 
 Setup: the user's guitar → passive guitar adapter → the AB13X USB-C plug → PC USB-C port. Recorded with
