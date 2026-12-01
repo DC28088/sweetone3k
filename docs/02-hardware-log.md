@@ -108,6 +108,28 @@ selftest rule). MMU on (`SCTLR 0x00c0180d`), payload copied to `0x1_0000_0000`. 
   the MMU (image block WB, framebuffer NC, upper bank WB) and secondary-core MMU entry, FP/NEON at EL1, and a raw
   (uncompressed) ramdisk payload at `0x85537000`.
 
+## 2026-12-01: M5b `audiodiag` stage 1: the ADSP boots from bare metal and stays READY
+
+Image `1ef8d25e…` (build `51a2db7-dirty`, 20 MB: the ADSP firmware from `local/adsp` as the payload; MMU off).
+OBSERVED (screen photo; a few digits are hidden behind the panel line and marked `?`):
+
+| Step | Result |
+| --- | --- |
+| Payload | ramdisk at `0x8434c000`, 28 files, 19,606,656 bytes |
+| SMEM | 4 partitions visible to apps, apps-ADSP partition present; no ADSP `slave-kernel` entry before boot |
+| RPMh | RSC id `0x10100` (v1), 8 TCS, 16 commands per TCS; cmd-db at `0x85f20000` (size `0x1?78`) |
+| Proxy votes | `lcx.lvl` @ `0x30030` level index 5 of 16 → 0; `lmx.lvl` @ `0x30040` level 4 of 16 → 0 (each acked in < 1 ms) |
+| SMP2P | outbound item 429 allocated at `0x861?f030`, 2 entries ("master-kernel", "sleepstate" = awake) |
+| PAS 1 | 28 program headers, hash = segment 1, relocatable, metadata 8,860 B; `init_image` 0/0; `mem_setup` 0/0; 26 segments, 19,586,305 bytes copied (Device writes, MMU off) in 2,893 ms; AOP `load_state adsp on` acked; `auth_and_reset` 0/0 in 98 ms |
+| ADSP state | `slave-kernel` = 2 (**READY**) at 0 ms after auth_and_reset returned; = 6 (READY + proxy-unvote) at 2 ms; **no ERR-FATAL during 30 s** |
+| GLINK SMEM items | 478 present, 479 absent, 480 present (480 = the ADSP's FIFO; 479 = ours to allocate) |
+
+- The ADSP firmware boots without iOS, XNU, Linux or Android: TrustZone PAS, RPMh, AOP QMP and SMP2P all work from
+  our bare-metal EL1 code. Comparable to ios-sweet's ~110-139 ms to READY (98 ms auth_and_reset, which includes
+  the boot here).
+- Not yet known: whether the audio PD inside the ADSP has started (it may wait for QRTR/pd-mapper on the `lpass`
+  GLINK edge). Stage 2 opens GLINK, answers QRTR/pd-mapper, then opens `apr_audio_svc` and asks APR for the ADSP state.
+
 ## 2026-12-01: guitar plug (AB13X) on the development PC
 
 Setup: the user's guitar → passive guitar adapter → the AB13X USB-C plug → PC USB-C port. Recorded with

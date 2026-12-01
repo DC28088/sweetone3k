@@ -31,8 +31,9 @@ CHECK_RELOCS = bad=$$($(READELF) -rW $@ | grep -E '^[0-9a-f]+ ' | grep -v R_AARC
 PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c
 BOOTDIAG_SRC := apps/bootdiag/main.c $(PLATFORM_SRC)
 
-.PHONY: all bootdiag enginetest clean
+.PHONY: all bootdiag enginetest audiodiag clean
 all: bootdiag enginetest
+audiodiag: $(BUILD)/audiodiag/boot.img
 bootdiag: $(BUILD)/bootdiag/boot.img
 enginetest: $(BUILD)/enginetest/boot.img
 
@@ -108,6 +109,38 @@ $(ET)/payload.bin: tools/mkpayload.py $(ENGINE)/weights/a2full.namb $(ENGINE)/te
 $(ET)/boot.img: $(ET)/Image $(ET)/payload.bin
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
 	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(ET)/payload.bin --dtb $(STOCK_DTB) -o $@
+	sha256sum $@ | tee $@.sha256
+
+# ---- audiodiag (M5b): ADSP boot from bare metal; needs the ADSP firmware in local/adsp (never committed) ----
+AD          := $(BUILD)/audiodiag
+ADSP_FW     ?= local/adsp
+AD_SRC      := apps/audiodiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/qmp.c platform/pas.c
+AD_OBJ      := $(AD)/start.o $(patsubst %.c,$(AD)/%.o,$(AD_SRC))
+ADSP_FILES   = $(sort $(wildcard $(ADSP_FW)/adsp.mdt $(ADSP_FW)/adsp.b[0-9][0-9]))
+
+$(AD)/start.o: boot/start.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(patsubst %.c,$(AD)/%.o,$(AD_SRC)): $(AD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(AD)/image.elf: $(AD_OBJ) boot/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) $(AD_OBJ) -o $@
+	@$(CHECK_RELOCS)
+
+$(AD)/Image: $(AD)/image.elf
+	$(OBJCOPY) -O binary $< $@
+	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
+
+$(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES)
+	@test -f $(ADSP_FW)/adsp.mdt || { echo "error: $(ADSP_FW)/adsp.mdt missing (ADSP firmware, local only)" >&2; exit 1; }
+	@mkdir -p $(dir $@)
+	$(PYTHON) -I tools/mkpayload.py $@ $(foreach f,$(ADSP_FILES),$(notdir $(f))=$(f))
+
+$(AD)/boot.img: $(AD)/Image $(AD)/payload.bin
+	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
+	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(AD)/payload.bin --dtb $(STOCK_DTB) -o $@
 	sha256sum $@ | tee $@.sha256
 
 clean:

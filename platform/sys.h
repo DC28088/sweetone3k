@@ -26,6 +26,23 @@ static inline int64_t smc4(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3)
 	return (int64_t)x0;
 }
 
+/* SMCCC call with x0..x5 in, x0/x1 out (Qualcomm SCM calls pass up to 4 arguments after the arginfo word). */
+static inline int64_t smc6(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+			   uint64_t *r1)
+{
+	register uint64_t x0 __asm__("x0") = fid, x1 __asm__("x1") = a1, x2 __asm__("x2") = a2, x3 __asm__("x3") = a3,
+			  x4 __asm__("x4") = a4, x5 __asm__("x5") = a5;
+	__asm__ volatile("smc #0"
+			 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5)
+			 :
+			 : "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	if (r1)
+		*r1 = x1;
+	return (int64_t)x0;
+}
+
+static inline uint64_t ms_since(uint64_t t0) { return (ticks() - t0) / (tick_hz() / 1000); }
+
 #define PSCI_VERSION		0x84000000UL
 #define PSCI_CPU_OFF		0x84000002UL
 #define PSCI_CPU_ON		0xc4000003UL

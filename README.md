@@ -7,7 +7,7 @@ hardware: guitar in → A2-Full → headphones out.
 No Linux, Android, XNU or iOS: one bare-metal AArch64 image, booted temporarily with `fastboot boot`.
 Nothing is flashed.
 
-**Status: M3 (standalone boot, all 8 cores) and M4 (TONE3000 A2-Full engine golden test PASSES on the phone) done; no live audio yet. See the hardware log.**
+**Status: M3 (standalone boot, all 8 cores) and M4 (TONE3000 A2-Full engine golden test PASSES on the phone) done; M5b stage 1: the audio DSP (ADSP) boots from bare metal and stays ready. No sound yet. See the hardware log.**
 
 Decided hardware: guitar via a USB-C audio plug (AB13X chip, UAC1) with the phone as USB host; output on the phone's 3.5 mm headphone jack; TONE3000 **A2-Full** model.
 
