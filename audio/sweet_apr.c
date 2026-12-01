@@ -125,6 +125,17 @@ size_t sweet_apr_afe_clock(uint8_t *out, size_t cap, uint16_t src_port, uint32_t
                           p, sizeof p);
 }
 
+size_t sweet_apr_afe_hw_vote(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint32_t block,
+                             const char *client)
+{
+    uint8_t p[4 + 8] = { 0 };
+    put32(p, block);
+    for (unsigned i = 0; i < 7 && client && client[i]; i++)   /* strlcpy into char[8], as q6afe.c */
+        p[4 + i] = (uint8_t)client[i];
+    return sweet_apr_pack(out, cap, APR_MSG_TYPE_SEQ_CMD, APR_SVC_AFE, src_port, 0, token,
+                          AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST, p, sizeof p);
+}
+
 /*
  * The same two parameters with a param_hdr_v3 (module, instance_id 0, param, u32 size). Linux sends these
  * (AFE_PORT_CMD_SET_PARAM_V3 / AFE_SVC_CMD_SET_PARAM_V2) when the ADSP supports instance IDs; the header

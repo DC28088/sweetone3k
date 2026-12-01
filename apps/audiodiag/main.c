@@ -1,6 +1,8 @@
 /*
- * M5b audiodiag, stages 1+2: boot the ADSP (LPASS Q6) from bare metal, open its GLINK edge, answer QRTR and
- * pd-mapper, then ask APR (apr_audio_svc) for the ADSP state (AVCS GET_STATE; 1 = running).
+ * M5b audiodiag, stages 1+2+3a: boot the ADSP (LPASS Q6) from bare metal, open its GLINK edge, answer QRTR and
+ * pd-mapper, ask APR (apr_audio_svc) for the ADSP state (AVCS GET_STATE; 1 = running), then (3a) bring the
+ * digital codec up far enough to find the WCD9375 on SoundWire and read its chip ID. 3a enables clocks, the
+ * codec's 1.8 V supply (L10A), its reset line and the SoundWire buses only: no amplifier, no analog output.
  * Sequence as ios-sweet's wland `adsp` (OBSERVED working on sweet, READY after ~110-139 ms there):
  *   RPMh proxy votes lcx/lmx (top levels) -> SMP2P outbound item 429 ("master-kernel", "sleepstate" = awake)
  *   -> TrustZone PAS 1: init_image, mem_setup 0x95700000+0x2600000, segments, AOP load_state adsp, auth_and_reset
@@ -22,6 +24,7 @@
 #include "../../platform/adspedge.h"
 #include "../../platform/qrtr.h"
 #include "../../audio/sweet_apr.h"
+#include "../../audio/lpass_cdc.h"
 #include "../../platform/usbnet.h"
 
 #ifndef BUILD_ID
@@ -160,6 +163,15 @@ static void fail(const char *what, long code)
 static int apr_state = -1;
 static unsigned apr_rx_count;
 
+/* One outstanding synchronous APR command (stage 3). */
+static struct {
+	uint32_t token, opcode, rsp_opcode;
+	int done;
+	uint32_t status, value;
+} pend;
+
+static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
 static void apr_rx(const uint8_t *p, size_t n)
 {
 	struct sweet_apr_msg m;
@@ -168,22 +180,192 @@ static void apr_rx(const uint8_t *p, size_t n)
 		kprintf("%5lu APR: MALFORMED %u BYTES\n", edge_ms(), (unsigned)n);
 		return;
 	}
+	uint32_t op = 0, st = 0;
 	if (m.opcode == AVCS_CMDRSP_ADSP_EVENT_GET_STATE && m.payload_len >= 4) {
-		apr_state = (int)(m.payload[0] | m.payload[1] << 8 | m.payload[2] << 16 | (uint32_t)m.payload[3] << 24);
+		apr_state = (int)le32(m.payload);
 		kprintf("%5lu APR: ADSP STATE %d (%s)\n", edge_ms(), apr_state, apr_state == 1 ? "RUNNING" : "?");
-	} else {
-		uint32_t op = 0, st = 0;
-		if (!sweet_apr_basic_result(&m, &op, &st))
+	} else if (pend.opcode && !pend.done && pend.rsp_opcode && m.opcode == pend.rsp_opcode) {
+		pend.value = m.payload_len >= 4 ? le32(m.payload) : 0;
+		pend.status = 0;
+		pend.done = 1;
+	} else if (!sweet_apr_basic_result(&m, &op, &st)) {
+		if (pend.opcode && !pend.done && op == pend.opcode) {
+			pend.status = st;
+			pend.done = 1;
+		} else {
 			kprintf("%5lu APR: RESULT OP %x STATUS %u\n", edge_ms(), op, st);
-		else
-			kprintf("%5lu APR: OPCODE %x FROM %u:%u\n", edge_ms(), m.opcode, m.src_domain, m.src_svc);
+		}
+	} else {
+		kprintf("%5lu APR: OPCODE %x FROM %u:%u\n", edge_ms(), m.opcode, m.src_domain, m.src_svc);
 	}
+}
+
+/* Send one command and wait for its answer. Returns the ADSP status (0 = OK), or -1 on timeout/send error. */
+static long apr_call(const uint8_t *pkt, size_t n, uint32_t rsp_opcode, unsigned timeout_ms, uint32_t *value)
+{
+	pend.token = le32(pkt + 12);
+	pend.opcode = le32(pkt + 16);
+	pend.rsp_opcode = rsp_opcode;
+	pend.done = 0;
+	pend.status = 0;
+	pend.value = 0;
+	if (!n || edge_apr_send(pkt, n))
+		return -1;
+	uint64_t t = ticks();
+	while (!pend.done && ms_since(t) < timeout_ms)
+		edge_poll(2);
+	long r = pend.done ? (long)pend.status : -1;
+	if (value)
+		*value = pend.value;
+	pend.opcode = 0;
+	return r;
+}
+
+/* ---- stage 3a: digital codec up to the WCD9375 chip ID ---- */
+
+static uint32_t token3 = 0x300;
+
+static long afe_clock(uint32_t id, uint32_t hz)
+{
+	uint8_t b[96];
+	long r = apr_call(b, sweet_apr_afe_clock(b, sizeof(b), 0, ++token3, id, hz, 1), 0, 1000, 0);
+	const char *how = "V1";
+	if (r) {	/* ADSPs that want the instance-id form refuse v1 */
+		r = apr_call(b, sweet_apr_afe_clock_v2(b, sizeof(b), 0, ++token3, id, hz, 1), 0, 1000, 0);
+		how = "V2";
+	}
+	kprintf("%5lu AFE CLOCK %x %u HZ: %s STATUS %ld\n", edge_ms(), id, hz, how, r);
+	return r;
+}
+
+static void show_pins(const char *when)
+{
+	kprintf("%5lu LPI %s:", edge_ms(), when);
+	for (unsigned pin = 18; pin <= 24; pin++)
+		kprintf(" %u=%x/%x", pin, lpi_val(pin), lpi_dir(pin));
+	kprintf("\n");
+}
+
+static int vrm_on(const char *name, unsigned mv, unsigned mode)
+{
+	uint32_t addr, aoff, alen;
+	if (rpmh_lookup(name, &addr, &aoff, &alen))
+		return -1;
+	int r1 = rpmh_write(addr + 0, mv, 200);		/* RPMH_REGULATOR_REG_VRM_VOLTAGE (mV) */
+	int r2 = rpmh_write(addr + 8, mode, 200);	/* VRM_MODE */
+	int r3 = rpmh_write(addr + 4, 1, 200);		/* VRM_ENABLE */
+	kprintf("%5lu RPMH %s @%x: %u MV MODE %u ON (RC %d %d %d)\n", edge_ms(), name, addr, mv, mode, r1, r2, r3);
+	return r1 || r2 || r3;
+}
+
+static void show_swrm(const char *name, uintptr_t b)
+{
+	kprintf("%5lu SWRM %s: VERSION %x PARAMS %x INTR %x SLV %x FIFO %x\n", edge_ms(), name,
+		swrm_rd(b, SWRM_COMP_HW_VERSION), swrm_rd(b, SWRM_COMP_PARAMS), swrm_rd(b, SWRM_INTERRUPT_STATUS),
+		swrm_rd(b, SWRM_MCP_SLV_STATUS), swrm_rd(b, SWRM_CMD_FIFO_STATUS));
+}
+
+/* Returns the number of steps passed; 7 = chip ID read. */
+static int stage3a(void)
+{
+	uint8_t b[96];
+	uint32_t handle = 0;
+	long r = -1;
+	for (int i = 0; i < 10 && r != 0; i++) {	/* the AFE answers EBUSY (12) while AVS services start */
+		r = apr_call(b, sweet_apr_afe_hw_vote(b, sizeof(b), 0, ++token3, AFE_LPASS_CORE_HW_MACRO_BLOCK,
+					"LPASS_HW_MACRO"), AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST, 1000, &handle);
+		kprintf("%5lu AFE LPASS CORE HW VOTE: STATUS %ld HANDLE %u\n", edge_ms(), r, handle);
+		if (r)
+			edge_poll(500);
+	}
+	if (r)
+		return 0;
+	if (afe_clock(Q6AFE_LPASS_CLK_ID_TX_CORE_MCLK, 19200000) ||
+	    afe_clock(Q6AFE_LPASS_CLK_ID_TX_CORE_NPL_MCLK, 19200000))
+		return 1;
+
+	/* Bolero: SoundWire pad slew rate (bolero_probe), TX MCLK (every macro's MCLK_MUX0), RX MCLK, both SWR clocks */
+	kprintf("%5lu CDC BEFORE: TX MCLK %x FS %x SWR %x, RX MCLK %x FS %x SWR %x, SLEW %x %x\n", edge_ms(),
+		rd32(CDC_TX_BASE), rd32(CDC_TX_BASE + 4), rd32(CDC_TX_SWR_CONTROL), rd32(CDC_RX_BASE + 0x100),
+		rd32(CDC_RX_BASE + 0x104), rd32(CDC_RX_SWR_CONTROL), rd32(0x62b6f000UL), rd32(0x62b6f004UL));
+	wr32(0x62b6f000UL, 0x3333);
+	wr32(0x62b6f004UL, 0xf);
+	cdc_tx_mclk_on();
+	cdc_rx_mclk_on();
+	cdc_swr_clk_on(CDC_TX_SWR_CONTROL);
+	cdc_swr_clk_on(CDC_RX_SWR_CONTROL);
+	kprintf("%5lu CDC AFTER:  TX MCLK %x FS %x SWR %x, RX MCLK %x FS %x SWR %x, SLEW %x %x\n", edge_ms(),
+		rd32(CDC_TX_BASE), rd32(CDC_TX_BASE + 4), rd32(CDC_TX_SWR_CONTROL), rd32(CDC_RX_BASE + 0x100),
+		rd32(CDC_RX_BASE + 0x104), rd32(CDC_RX_SWR_CONTROL), rd32(0x62b6f000UL), rd32(0x62b6f004UL));
+
+	/* SoundWire pins (aud_active): TX clk 18 func2, data 19 func3, 20 func2; RX clk 21, data 22, 23 func2 */
+	show_pins("BEFORE");
+	lpi_pin(18, 2, 8, LPI_KEEPER, -1);
+	lpi_pin(19, 3, 8, LPI_KEEPER, -1);
+	lpi_pin(20, 2, 8, LPI_KEEPER, -1);
+	for (unsigned pin = 21; pin <= 23; pin++)
+		lpi_pin(pin, 2, 8, LPI_KEEPER, -1);
+
+	/* SoundWire masters up before the codec leaves reset (swrm_probe runs before wcd937x_bind) */
+	show_swrm("TX", SWRM_TX_BASE);
+	show_swrm("RX", SWRM_RX_BASE);
+	swrm_master_init(SWRM_TX_BASE);
+	swrm_master_init(SWRM_RX_BASE);
+
+	/* WCD937x static supplies: L10A 1.8 V (rxtx LDO + vddpx-1, 35 mA total: HPM). BOB (micbias) untouched. */
+	if (vrm_on("ldoa10", 1800, 7))
+		return 2;
+	udelay(1000);
+
+	/* wcd937x_reset: aud_sleep (func2, 16 mA, no pull, low), then aud_active (high); 5 ms for auto-enumeration */
+	lpi_pin(WCD937X_RESET_PIN, 2, 16, LPI_NO_PULL, 0);
+	udelay(1000);
+	lpi_pin(WCD937X_RESET_PIN, 2, 16, LPI_NO_PULL, 1);
+	show_pins("AFTER");
+	uint64_t t = ticks();
+	struct swrm_slave tx = { 0 }, rx = { 0 };
+	int ftx = -1, frx = -1;
+	while (ms_since(t) < 1000 && (ftx || frx)) {
+		edge_poll(5);
+		ftx = swrm_find_slave(SWRM_TX_BASE, WCD937X_TX_SLAVE_ID, &tx);
+		frx = swrm_find_slave(SWRM_RX_BASE, WCD937X_RX_SLAVE_ID, &rx);
+	}
+	show_swrm("TX", SWRM_TX_BASE);
+	show_swrm("RX", SWRM_RX_BASE);
+	kprintf("%5lu SWR TX SLAVE: %d DEV %u ID %x:%x STATUS %u AFTER %lu MS\n", edge_ms(), ftx, tx.dev_num,
+		tx.id_hi, tx.id_lo, tx.status, ms_since(t));
+	kprintf("%5lu SWR RX SLAVE: %d DEV %u ID %x:%x STATUS %u\n", edge_ms(), frx, rx.dev_num, rx.id_hi, rx.id_lo,
+		rx.status);
+	if (ftx)
+		return 3;
+
+	/* Read the codec through the TX slave (the wcd937x regmap uses it): SCP DevId 0x50-0x55, chip ID, efuse */
+	uint8_t d[6] = { 0 }, id[4] = { 0 }, efuse = 0;
+	int bad = 0;
+	for (unsigned i = 0; i < 6; i++)
+		bad |= swrm_read(SWRM_TX_BASE, tx.dev_num, 0x50 + i, &d[i]);
+	kprintf("%5lu SCP DEVID: %x %x %x %x %x %x%s\n", edge_ms(), d[0], d[1], d[2], d[3], d[4], d[5],
+		bad ? " (READ ERRORS)" : "");
+	bad = 0;
+	for (unsigned i = 0; i < 4; i++)
+		bad |= swrm_read(SWRM_TX_BASE, tx.dev_num, 0x3401 + i, &id[i]);
+	bad |= swrm_read(SWRM_TX_BASE, tx.dev_num, 0x34b0, &efuse);
+	unsigned variant = (efuse & 0x1e) >> 1;
+	kprintf("%5lu WCD937X CHIP ID %x %x %x %x, EFUSE %x: VARIANT %u (%s)%s\n", edge_ms(), id[0], id[1], id[2], id[3],
+		efuse, variant, variant == 5 ? "WCD9375" : variant == 0 ? "WCD9370" : "?", bad ? " (READ ERRORS)" : "");
+	if (bad)
+		return 4;
+	if (!(id[0] == 1 && id[1] == 0 && id[2] == 0xa && id[3] == 1))
+		return 5;
+	if (rx.dev_num == 0 || frx)
+		return 6;
+	return 7;
 }
 
 void main(uint64_t dtb)
 {
 	fb_clear(C_BLACK);
-	head("SWEETONE3K AUDIODIAG (M5B) STAGES 1+2\n");
+	head("SWEETONE3K AUDIODIAG (M5B) STAGES 1+2+3A\n");
 	kprintf("BUILD %s\n", BUILD_ID);
 
 	/* USB log first: the PC (tools/usblog.py) receives everything printed from here on. */
@@ -273,8 +455,27 @@ void main(uint64_t dtb)
 				crash_reason();
 			}
 		}
-		if (apr_state == 1 && edge_ms() > apr_sent_ms + 20000)
-			break;	/* answered, then watched for 20 s more */
+		if (apr_state == 1 && edge_ms() > apr_sent_ms + 2000)
+			break;	/* answered, then watched for 2 s more */
+	}
+
+	int s3 = -1;
+	if (apr_state == 1 && !fatal) {
+		head("STAGE 3A: DIGITAL CODEC, SOUNDWIRE, WCD9375 ID\n");
+		s3 = stage3a();
+		kprintf("%5lu STAGE 3A: %d OF 7 STEPS\n", edge_ms(), s3);
+		t0 = ticks();
+		while (ms_since(t0) < 10000) {	/* watch the ADSP for 10 s after the codec work */
+			edge_poll(5);
+			if (adsp_state(&v) == 0 && v != last) {
+				kprintf("%5lu SLAVE-KERNEL %x%s\n", edge_ms(), v, v & 1 ? " ERR-FATAL" : "");
+				last = v;
+				if ((v & 1) && !fatal) {
+					fatal = 1;
+					crash_reason();
+				}
+			}
+		}
 	}
 
 	edge_summary();
@@ -282,8 +483,10 @@ void main(uint64_t dtb)
 		qrtr_stats.servers, qrtr_stats.pd_lookups, qrtr_stats.tftp_requests);
 	int ok = apr_state == 1 && !fatal && !qrtr_stats.pd_failures;
 	fb_color(ok ? C_GREEN : C_RED);
-	if (ok)
-		kprintf("RESULT: APR ANSWERS, ADSP RUNNING (STATE 1), NO FAULT\n");
+	if (ok && s3 == 7)
+		kprintf("RESULT: ADSP RUNNING, WCD9375 FOUND ON BOTH SOUNDWIRE BUSES, NO FAULT\n");
+	else if (ok)
+		kprintf("RESULT: ADSP RUNNING, NO FAULT; STAGE 3A STOPPED AFTER STEP %d\n", s3);
 	else if (apr_state == 1)
 		kprintf("RESULT: APR ANSWERED, BUT A FAULT FOLLOWED\n");
 	else if (apr_sent)

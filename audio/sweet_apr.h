@@ -50,6 +50,15 @@
 #define AFE_PARAM_ID_I2S_CONFIG           0x0001020Du
 #define AFE_MODULE_CLOCK_SET              0x0001028Fu
 #define AFE_PARAM_ID_CLOCK_SET            0x00010290u
+/* LPASS core hardware vote (q6afe-v2.h): answered with AFE_CMD_RSP_..., payload u32 client handle. */
+#define AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST     0x000100F4u
+#define AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST 0x000100F5u
+#define AFE_LPASS_CORE_HW_MACRO_BLOCK     3u
+/* Codec macro clocks (sm6150-audio-overlay.dtsi qcom,codec-lpass-clk-id) */
+#define Q6AFE_LPASS_CLK_ID_TX_CORE_MCLK   0x30Cu
+#define Q6AFE_LPASS_CLK_ID_TX_CORE_NPL_MCLK 0x30Du
+#define Q6AFE_LPASS_CLK_ID_RX_CORE_MCLK   0x30Eu
+#define Q6AFE_LPASS_CLK_ID_RX_CORE_NPL_MCLK 0x30Fu
 #define AFE_PORT_ID_PRIMARY_MI2S_RX       0x1000u
 #define AFE_PORT_ID_PRIMARY_MI2S_TX       0x1001u
 /* q6audio_get_port_index(AFE_PORT_ID_PRIMARY_MI2S_RX): the AFE service commands carry this as their APR token. */
@@ -111,6 +120,9 @@ size_t sweet_apr_afe_i2s_config(uint8_t *out, size_t cap, uint16_t src_port, uin
                                 uint32_t sample_rate, uint16_t bit_width, uint16_t sd_lines, uint16_t stereo);
 size_t sweet_apr_afe_clock(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint32_t clk_id,
                            uint32_t freq_hz, int enable);
+/* AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST: u32 hw_block_id, char client_name[8] (NUL-terminated, truncated). */
+size_t sweet_apr_afe_hw_vote(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint32_t block,
+                             const char *client);
 /* The param_hdr_v3 forms, used when the ADSP reports instance-ID support (AFE_PORT_CMD_SET_PARAM_V3 /
  * AFE_SVC_CMD_SET_PARAM_V2). Same fields, 4-byte larger header. */
 size_t sweet_apr_afe_i2s_config_v3(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint16_t port_id,

@@ -197,6 +197,57 @@ usblog: fastboot back
   + `fastboot boot`. (First attempt: the PC-side command failed with ENETUNREACH while NetworkManager re-activated
   the profile; the tool now retries for 10 s.)
 
+## 2026-12-02: M5b `audiodiag` stage 3a: digital codec clocked, WCD9375 found on both SoundWire buses
+
+Image `d0582caf…` (`d2902dc-dirty`), run hands-free over the USB log. Sequence and register layouts from the vendor
+audio-kernel (`MiCode/vendor_qcom_opensource_audio-kernel`, branch `sweet-r-oss`, read-only reference under
+`local/ref/`, not committed) and the sweet DT (`sm6150-audio-overlay.dtsi`, `sm6150-lpi.dtsi`):
+
+1. AFE `REMOTE_LPASS_CORE_HW_VOTE_REQUEST` (block 3 "LPASS_HW_MACRO"), as the `lpass_core_hw_vote` clock.
+2. AFE clock set (v1 `AFE_SVC_CMD_SET_PARAM`) TX core MCLK 0x30C and TX NPL 0x30D at 19.2 MHz: every Bolero macro's
+   MCLK_MUX0 is the TX macro, so RX register access needs only these two (`bolero_mclk_mux_tbl`).
+3. Bolero: SoundWire pad slew registers (0x62b6f000 = 0x3333, +4 = 0xf), TX/RX macro MCLK + FS counter, TX/RX SWR clock
+   (reset pulse + enable).
+4. LPI pins 18-23 to their SoundWire functions (8 mA, keeper); both SoundWire masters initialised (`swrm_master_init`:
+   9.6 MHz bus, 50 x 2 frame, auto-enumeration).
+5. RPMh VRM `ldoa10` (PM6150 L10, WCD937x rxtx LDO + vddpx-1): 1800 mV, HPM, enabled. BOB (micbias) and L15A (buck,
+   needed for the headphone amplifier later) not touched.
+6. WCD937x reset (LPI gpio24) low, then high; poll enumeration.
+7. Codec registers read through the TX slave's command FIFO.
+
+OBSERVED:
+
+```text
+ 3584 AFE LPASS CORE HW VOTE: STATUS 0 HANDLE 22
+ 3591 AFE CLOCK 30c 19200000 HZ: V1 STATUS 0
+ 3596 AFE CLOCK 30d 19200000 HZ: V1 STATUS 0
+ 3599 CDC BEFORE: TX MCLK 0 FS 0 SWR 0, RX MCLK 0 FS 0 SWR 0, SLEW 0 0
+ 3605 CDC AFTER:  TX MCLK 1 FS 1 SWR 1, RX MCLK 3 FS 1 SWR 1, SLEW 3333 f
+ 3611 LPI BEFORE: 18=401/0 19=401/0 20=401/0 21=401/0 22=401/0 23=401/0 24=401/0
+ 3617 SWRM TX: VERSION 1050000 PARAMS 36840c1 INTR 0 SLV 0 FIFO 0
+ 3622 SWRM RX: VERSION 1050000 PARAMS 2684026 INTR 0 SLV 0 FIFO 0
+ 3628 RPMH ldoa10 @41e00: 1800 MV MODE 7 ON (RC 0 0 0)
+ 3635 LPI AFTER: 18=4ca/1 19=4ce/1 20=4ca/1 21=4ca/1 22=4ca/0 23=4ca/1 24=7c8/2
+ 3646 SWRM TX: VERSION 1050000 PARAMS 36840c1 INTR 6 SLV 4 FIFO 0
+ 3651 SWRM RX: VERSION 1050000 PARAMS 2684026 INTR 6 SLV 4 FIFO 0
+ 3657 SWR TX SLAVE: 0 DEV 1 ID a:1170223 STATUS 1 AFTER 15 MS
+ 3662 SWR RX SLAVE: 0 DEV 1 ID a:1170224 STATUS 1
+ 3669 SCP DEVID: 23 2 17 1 a 0
+ 3673 WCD937X CHIP ID 1 0 a 1, EFUSE a: VARIANT 5 (WCD9375)
+ 3678 STAGE 3A: 7 OF 7 STEPS
+RESULT: ADSP RUNNING, WCD9375 FOUND ON BOTH SOUNDWIRE BUSES, NO FAULT
+```
+
+- Both SoundWire masters are v1.5 (0x01050000). The WCD937x attached as device 1 on each bus 15 ms after reset release
+  (interrupt status 6 = new slave attached + enumeration status changed); IDs match the DT slave addresses
+  0x01170223 (TX) and 0x01170224 (RX). The bytes contain MIPI manufacturer 0x0217 (Qualcomm) and part 0x010a, which
+  is the WCD937x SoundWire ID in mainline Linux.
+- Chip ID 01 00 0a 01 matches the driver's register defaults; efuse variant 5 = WCD9375.
+- The ADSP stayed up with no fault for the 10 s watch afterwards.
+- Read-back notes (interpretation, not documented): LPI VAL bit 10 reads 1 on every pin and DIR bit 0 seems to
+  reflect the input level; the written fields (function, drive, pull, output) read back as written.
+- Nothing analog was enabled: no class-H buck, no HPH/EAR/AUX amplifier.
+
 ## 2026-12-01: guitar plug (AB13X) on the development PC
 
 Setup: the user's guitar → passive guitar adapter → the AB13X USB-C plug → PC USB-C port. Recorded with

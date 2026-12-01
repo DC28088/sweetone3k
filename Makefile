@@ -115,7 +115,7 @@ $(ET)/boot.img: $(ET)/Image $(ET)/payload.bin
 AD          := $(BUILD)/audiodiag
 ADSP_FW     ?= local/adsp
 AD_SRC      := apps/audiodiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/qmp.c platform/pas.c \
-	platform/glink.c platform/adspedge.c platform/qrtr.c audio/sweet_apr.c
+	platform/glink.c platform/adspedge.c platform/qrtr.c audio/sweet_apr.c audio/lpass_cdc.c
 AD_OBJ      := $(AD)/start.o $(patsubst %.c,$(AD)/%.o,$(AD_SRC))
 ADSP_FILES   = $(sort $(wildcard $(ADSP_FW)/adsp.mdt $(ADSP_FW)/adsp.b[0-9][0-9]))
 
