@@ -14,7 +14,7 @@ BUILD    := build
 BUILD_ID := $(shell git rev-parse --short HEAD 2>/dev/null || echo nocommit)$(shell git diff --quiet HEAD 2>/dev/null || echo -dirty)
 
 CFLAGS := -std=c11 -O2 -ffreestanding -nostdlib -fno-pic -fno-pie -mcmodel=small -mgeneral-regs-only \
-	-mstrict-align -fno-stack-protector -fno-common -Wall -Wextra -Werror -DBUILD_ID='"$(BUILD_ID)"'
+	-mstrict-align -fno-stack-protector -fno-common -Ilibc-min/include -Wall -Wextra -Werror -DBUILD_ID='"$(BUILD_ID)"'
 LDFLAGS := -static-pie -nostdlib -Wl,--no-dynamic-linker -Wl,-z,norelro -Wl,-z,notext -T boot/link.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N
 
 # Same boot.img v2 layout as the image proven on sweet by the ios-sweet shim.
@@ -114,7 +114,8 @@ $(ET)/boot.img: $(ET)/Image $(ET)/payload.bin
 # ---- audiodiag (M5b): ADSP boot from bare metal; needs the ADSP firmware in local/adsp (never committed) ----
 AD          := $(BUILD)/audiodiag
 ADSP_FW     ?= local/adsp
-AD_SRC      := apps/audiodiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/qmp.c platform/pas.c
+AD_SRC      := apps/audiodiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/qmp.c platform/pas.c \
+	platform/glink.c platform/adspedge.c platform/qrtr.c audio/sweet_apr.c
 AD_OBJ      := $(AD)/start.o $(patsubst %.c,$(AD)/%.o,$(AD_SRC))
 ADSP_FILES   = $(sort $(wildcard $(ADSP_FW)/adsp.mdt $(ADSP_FW)/adsp.b[0-9][0-9]))
 

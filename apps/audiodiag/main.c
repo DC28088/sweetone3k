@@ -1,5 +1,6 @@
 /*
- * M5b audiodiag, stage 1: boot the ADSP (LPASS Q6) from bare metal and watch it come up.
+ * M5b audiodiag, stages 1+2: boot the ADSP (LPASS Q6) from bare metal, open its GLINK edge, answer QRTR and
+ * pd-mapper, then ask APR (apr_audio_svc) for the ADSP state (AVCS GET_STATE; 1 = running).
  * Sequence as ios-sweet's wland `adsp` (OBSERVED working on sweet, READY after ~110-139 ms there):
  *   RPMh proxy votes lcx/lmx (top levels) -> SMP2P outbound item 429 ("master-kernel", "sleepstate" = awake)
  *   -> TrustZone PAS 1: init_image, mem_setup 0x95700000+0x2600000, segments, AOP load_state adsp, auth_and_reset
@@ -17,6 +18,10 @@
 #include "../../platform/rpmh.h"
 #include "../../platform/qmp.h"
 #include "../../platform/pas.h"
+#include "../../platform/glink.h"
+#include "../../platform/adspedge.h"
+#include "../../platform/qrtr.h"
+#include "../../audio/sweet_apr.h"
 
 #ifndef BUILD_ID
 #define BUILD_ID "unknown"
@@ -149,37 +154,54 @@ static void fail(const char *what, long code)
 	halt_for_fastboot();
 }
 
+/* ---- stage 2: GLINK edge, QRTR/pd-mapper, APR ---- */
+
+static int apr_state = -1;
+static unsigned apr_rx_count;
+
+static void apr_rx(const uint8_t *p, size_t n)
+{
+	struct sweet_apr_msg m;
+	apr_rx_count++;
+	if (sweet_apr_parse(p, n, &m)) {
+		kprintf("%5lu APR: MALFORMED %u BYTES\n", edge_ms(), (unsigned)n);
+		return;
+	}
+	if (m.opcode == AVCS_CMDRSP_ADSP_EVENT_GET_STATE && m.payload_len >= 4) {
+		apr_state = (int)(m.payload[0] | m.payload[1] << 8 | m.payload[2] << 16 | (uint32_t)m.payload[3] << 24);
+		kprintf("%5lu APR: ADSP STATE %d (%s)\n", edge_ms(), apr_state, apr_state == 1 ? "RUNNING" : "?");
+	} else {
+		uint32_t op = 0, st = 0;
+		if (!sweet_apr_basic_result(&m, &op, &st))
+			kprintf("%5lu APR: RESULT OP %x STATUS %u\n", edge_ms(), op, st);
+		else
+			kprintf("%5lu APR: OPCODE %x FROM %u:%u\n", edge_ms(), m.opcode, m.src_domain, m.src_svc);
+	}
+}
+
 void main(uint64_t dtb)
 {
 	fb_clear(C_BLACK);
-	head("SWEETONE3K AUDIODIAG (M5B) STAGE 1\n");
-	kprintf("ADSP BOOT, BUILD %s\n\n", BUILD_ID);
+	head("SWEETONE3K AUDIODIAG (M5B) STAGES 1+2\n");
+	kprintf("BUILD %s\n", BUILD_ID);
 
 	struct initrd rd = { 0, 0 };
 	if (fdt_walk((const void *)dtb, fdt_initrd, &rd) < 0 || rd.end <= rd.start)
 		fail("NO RAMDISK IN /CHOSEN", 0);
 	const uint8_t *pl = (const uint8_t *)rd.start;
 	int nf = payload_check(pl, rd.end - rd.start);
-	kprintf("PAYLOAD AT %lx: %d FILES, %lu BYTES\n", rd.start, nf, rd.end - rd.start);
 	if (nf < 0)
 		fail("PAYLOAD", nf);
 	struct payload_file mdt;
 	if (payload_find(pl, "adsp.mdt", &mdt))
 		fail("ADSP.MDT NOT IN PAYLOAD", 0);
 
-	head("\nSMEM\n");
+	head("STAGE 1: ADSP BOOT\n");
 	int np = smem_init();
-	kprintf("PARTITIONS VISIBLE: %d, APPS-ADSP: %s\n", np, smem_has_partition(SMEM_HOST_ADSP) ? "YES" : "NO");
 	if (np < 0 || !smem_has_partition(SMEM_HOST_ADSP))
 		fail("NO SMEM APPS-ADSP PARTITION", np);
-	uint32_t v0 = 0;
-	kprintf("ADSP SLAVE-KERNEL BEFORE: %s %x\n", adsp_state(&v0) ? "NONE" : "PRESENT", v0);
-
-	head("\nRPMH\n");
 	struct rpmh_info ri;
 	int r = rpmh_init(&ri);
-	kprintf("RSC ID %x, %u TCS, %u CMDS/TCS\nCMD-DB %x + %x -> %d\n", ri.rsc_id, ri.tcs_count, ri.cmds_per_tcs,
-		ri.db_pa, ri.db_size, r);
 	if (r)
 		fail("RPMH INIT", r);
 	const char *arcs[2] = { "lcx.lvl", "lmx.lvl" };
@@ -188,61 +210,76 @@ void main(uint64_t dtb)
 		unsigned top, nl;
 		if (rpmh_arc_top(arcs[i], &addr, &top, &nl))
 			fail("ARC NOT IN CMD-DB", i);
-		uint64_t t0 = ticks();
 		int w = rpmh_write(addr, top, 200);
-		kprintf("VOTE %s ADDR %x LEVEL %u/%u -> %d (%lu MS)\n", arcs[i], addr, top, nl, w, ms_since(t0));
 		if (w)
 			fail("RPMH VOTE", w);
 	}
-
-	head("\nSMP2P\n");
 	uint64_t out;
 	if (smp2p_out_create(&out))
 		fail("SMP2P OUT ITEM 429", 0);
-	kprintf("OUT ITEM 429 AT %lx, %u ENTRIES\n", out, rd32(out + 12) >> 16);
-
-	head("\nTRUSTZONE PAS 1 (ADSP)\n");
 	struct pas_args pa = { PAS_ADSP, pl, "adsp", ADSP_PA, ADSP_SIZE, META_PA, "adsp" };
 	struct pas_report rep = { 0 };
 	int p = pas_load(&pa, &rep);
-	kprintf("PHDRS %u, HASH SEG %d, RELOC %d, META %u B\n", rep.phnum, rep.hash_index, rep.relocatable, rep.meta_len);
-	kprintf("INIT_IMAGE %ld/%lx  MEM_SETUP %ld/%lx\n", rep.rc_init, rep.r1_init, rep.rc_setup, rep.r1_setup);
-	kprintf("%u SEGMENTS, %lu BYTES IN %lu MS\n", rep.segments, rep.bytes, rep.copy_ms);
-	kprintf("AOP LOAD_STATE -> %d\n", rep.rc_qmp);
-	kprintf("AUTH_AND_RESET %ld/%lx IN %lu MS\n", rep.rc_auth, rep.r1_auth, rep.auth_ms);
+	kprintf("PAS: INIT %ld SETUP %ld AUTH %ld, %lu BYTES\n", rep.rc_init, rep.rc_setup, rep.rc_auth, rep.bytes);
 	if (p)
 		fail("PAS AT STEP", rep.step);
-
-	head("\nADSP STATE (30 S)\n");
 	uint64_t t0 = ticks();
-	uint32_t last = 0xffffffffu;
-	int ready = 0, fatal = 0, lines = 0;
-	while (ms_since(t0) < 30000 && lines < 12) {
-		uint32_t v;
+	uint32_t v = 0, last = 0xffffffffu;
+	while (ms_since(t0) < 2000 && !(adsp_state(&v) == 0 && (v & 2)))
+		;
+	kprintf("SLAVE-KERNEL %x AFTER %lu MS\n", v, ms_since(t0));
+	if (!(v & 2) || (v & 1))
+		fail("ADSP NOT READY", (long)v);
+	last = v;
+
+	head("STAGE 2: GLINK / QRTR / APR (TIME IN MS)\n");
+	t0 = ticks();
+	while (!glink_remote_ready() && ms_since(t0) < 10000)
+		;
+	if (!glink_remote_ready())
+		fail("NO GLINK RX FIFO (ITEM 480)", 0);
+	edge_set_rx(qrtr_rx, apr_rx);
+	if (edge_open(1500, t0))
+		fail("GLINK OPEN", 0);
+
+	int apr_sent = 0, fatal = 0;
+	uint64_t apr_sent_ms = 0;
+	while (ms_since(t0) < 60000) {
+		edge_poll(5);
+		if (!apr_sent && edge_apr_up()) {
+			uint8_t b[64];
+			size_t n = sweet_apr_avcs_get_state(b, sizeof(b), 0x20, 1);
+			if (n && !edge_apr_send(b, n)) {
+				apr_sent = 1;
+				apr_sent_ms = edge_ms();
+				kprintf("%5lu APR: GET_STATE SENT\n", apr_sent_ms);
+			}
+		}
 		if (adsp_state(&v) == 0 && v != last) {
-			kprintf("%5lu MS: SLAVE-KERNEL %x%s%s%s%s\n", ms_since(t0), v, v & 1 ? " ERR-FATAL" : "",
-				v & 2 ? " READY" : "", v & 4 ? " UNVOTE" : "", v & 8 ? " STOP-ACK" : "");
+			kprintf("%5lu SLAVE-KERNEL %x%s\n", edge_ms(), v, v & 1 ? " ERR-FATAL" : "");
 			last = v;
-			lines++;
-			if (v & 2)
-				ready = 1;
 			if ((v & 1) && !fatal) {
 				fatal = 1;
 				crash_reason();
 			}
 		}
+		if (apr_state == 1 && edge_ms() > apr_sent_ms + 20000)
+			break;	/* answered, then watched for 20 s more */
 	}
-	if (last == 0xffffffffu)
-		kprintf("NO SLAVE-KERNEL ENTRY IN 30 S\n");
-	uint64_t gp;
-	uint32_t gs;
-	kprintf("GLINK SMEM ITEMS 478/479/480: %s %s %s\n",
-		smem_get(SMEM_HOST_ADSP, 478, &gp, &gs) ? "-" : "Y", smem_get(SMEM_HOST_ADSP, 479, &gp, &gs) ? "-" : "Y",
-		smem_get(SMEM_HOST_ADSP, 480, &gp, &gs) ? "-" : "Y");
 
-	fb_color(ready && !fatal ? C_GREEN : C_RED);
-	kprintf("\nRESULT: %s\n", ready && !fatal ? "ADSP UP AND STILL READY AFTER 30 S" :
-				 ready ? "ADSP CAME UP, THEN FAILED" : "ADSP NOT READY");
+	edge_summary();
+	kprintf("QRTR: HELLO %u LOOKUPS %u SERVERS %u PDM %u TFTP %u\n", qrtr_stats.hello, qrtr_stats.lookups,
+		qrtr_stats.servers, qrtr_stats.pd_lookups, qrtr_stats.tftp_requests);
+	int ok = apr_state == 1 && !fatal && !qrtr_stats.pd_failures;
+	fb_color(ok ? C_GREEN : C_RED);
+	if (ok)
+		kprintf("RESULT: APR ANSWERS, ADSP RUNNING (STATE 1), NO FAULT\n");
+	else if (apr_state == 1)
+		kprintf("RESULT: APR ANSWERED, BUT A FAULT FOLLOWED\n");
+	else if (apr_sent)
+		kprintf("RESULT: APR CHANNEL OPEN, NO STATE ANSWER (RX %u)\n", apr_rx_count);
+	else
+		kprintf("RESULT: NO APR CHANNEL IN 60 S\n");
 	fb_color(C_GREEN);
 	fb_puts("PLEASE PHOTOGRAPH THIS SCREEN.\n");
 	halt_for_fastboot();
