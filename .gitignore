@@ -1,0 +1,12 @@
+# Build outputs
+/build/
+
+# Local-only inputs: stock DTB, ADSP firmware, models, device dumps (never commit)
+/local/
+/firmware/
+*.mdt
+*.b[0-9][0-9]
+*.dtb
+*.img
+*.simg
+*.log

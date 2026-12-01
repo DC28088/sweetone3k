@@ -1,0 +1,41 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+#define rsr(r) ({ uint64_t _v; __asm__ volatile("mrs %0, " #r : "=r"(_v)); _v; })
+#define wsr(r, v) __asm__ volatile("msr " #r ", %0" : : "r"((uint64_t)(v)))
+#define isb() __asm__ volatile("isb" ::: "memory")
+#define dsb() __asm__ volatile("dsb sy" ::: "memory")
+
+static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *)a; }
+static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
+
+static inline uint64_t ticks(void) { isb(); return rsr(cntvct_el0); }
+static inline uint64_t tick_hz(void) { return rsr(cntfrq_el0); }
+void delay_ms(unsigned ms);
+
+/* SMCCC fast call: x0..x3 in, x0 out (x4..x17 may be clobbered). */
+static inline int64_t smc4(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	register uint64_t x0 __asm__("x0") = fid, x1 __asm__("x1") = a1, x2 __asm__("x2") = a2, x3 __asm__("x3") = a3;
+	__asm__ volatile("smc #0"
+			 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+			 :
+			 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+			   "memory");
+	return (int64_t)x0;
+}
+
+#define PSCI_VERSION		0x84000000UL
+#define PSCI_CPU_OFF		0x84000002UL
+#define PSCI_CPU_ON		0xc4000003UL
+#define PSCI_AFFINITY_INFO	0xc4000004UL
+#define PSCI_SYSTEM_RESET	0x84000009UL
+#define PSCI_FEATURES		0x8400000aUL
+#define PSCI_SYSTEM_RESET2	0xc4000012UL
+#define SMCCC_VERSION		0x80000000UL
+
+/* Reboot into ABL fastboot (sweet facts: IMEM restart_reason and PS_HOLD, as observed in ios-sweet). */
+void reboot_to_fastboot(void) __attribute__((noreturn));
+/* Prints the manual-fastboot hint and parks the core (auto reboot needs the PMIC PON reason: not yet). */
+void halt_for_fastboot(void) __attribute__((noreturn));
