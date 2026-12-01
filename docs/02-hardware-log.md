@@ -130,6 +130,56 @@ OBSERVED (screen photo; a few digits are hidden behind the panel line and marked
 - Not yet known: whether the audio PD inside the ADSP has started (it may wait for QRTR/pd-mapper on the `lpass`
   GLINK edge). Stage 2 opens GLINK, answers QRTR/pd-mapper, then opens `apr_audio_svc` and asks APR for the ADSP state.
 
+## 2026-12-01: M5b `audiodiag` stage 2: GLINK, QRTR, pd-mapper and APR work; the ADSP's audio service answers
+
+Image `4f617780…` (commit `0fdacf2`), confirmed by screen photo; then reproduced with image `a6641e6e…`
+(`0fdacf2-dirty` + USB log), whose complete log arrived over USB (`local/logs/usblog-first.txt`, not in git).
+OBSERVED (values from the USB log):
+
+```text
+PAS: INIT 0 SETUP 0 AUTH 0, 19586305 BYTES
+SLAVE-KERNEL 2 AFTER 13 MS
+    0 GLINK DESC TX 0/0 RX 0/0
+ 1502 AFTER 1500 MS: TX 0/0 RX 0/0
+ 1505 GLINK REMOTE VERSION 1 FEAT 7
+ 1508 GLINK VERSION ACKED (1, 1)
+ 1511 OPEN "glink_ssr"            1515 OPEN "IPCRTR"           1518 OPEN "fastrpcglink-apps-dsp"
+ 1523 OPEN "LOOPBACK_CTL_LPASS"   1527 OPEN "apr_audio_svc"    1531 OPEN "apr_apps2"
+ 1543 QRTR HELLO FROM NODE 5; PD-MAPPER + TFTP ANNOUNCED
+ 1549 ADSP SERVER 769 INST 0      1551 ADSP SERVER 66 INST 4a   1554 ADSP SERVER 43 INST 14
+ 1557/1559/1562 ADSP SERVER 15 INST 20 / 21 / 22
+ 1565 PD-MAPPER "avs/audio" -> 1
+ 1568 PD-MAPPER "tms/pdr_enabled" -> 0
+ 1572 APR: GET_STATE SENT
+ 1574 SLAVE-KERNEL 6
+ 1577 PD-MAPPER "tms/pddump_disabled" -> 0
+ 1580 APR: ADSP STATE 1 (RUNNING)
+CHANNELS 6: glink_ssr(0) IPCRTR(14) fastrpcglink-apps-dsp(0) LOOPBACK_CTL_LPASS(0) apr_audio_svc(1) apr_apps2(0)
+QRTR: HELLO 1 LOOKUPS 0 SERVERS 10 PDM 3 TFTP 0
+RESULT: APR ANSWERS, ADSP RUNNING (STATE 1), NO FAULT
+```
+
+- **The ADSP's audio service (APR, AVCS) answers `ADSP_EVENT_GET_STATE` with 1 = running**, 8 ms after the request,
+  ~1.6 s after the edge opened. No ERR-FATAL, no PD failure report, no TFTP file request during the 20 s watch.
+- The ADSP asked pd-mapper for `avs/audio` (1 domain: `msm/adsp/audio_pd`), `tms/pdr_enabled` and
+  `tms/pddump_disabled` (0 domains each); it never looked up a service of ours (LOOKUPS 0).
+- QRTR servers the ADSP announced (service numbers in decimal): 769, 66 (instance 0x4a = 74, the service-registry
+  notifier per the .jsn instance id: INFERENCE), 43, and 15 (instances 0x20-0x22). Their meaning is not needed yet.
+- Channels the ADSP opened: `glink_ssr`, `IPCRTR`, `fastrpcglink-apps-dsp`, `LOOPBACK_CTL_LPASS`, `apr_audio_svc`,
+  `apr_apps2`.
+
+## 2026-12-01: USB log (CDC-ECM) from bare metal
+
+Same image `a6641e6e…`. `platform/usbnet.c` restarts the DWC3 in device mode after ABL (soft reset, own event buffer,
+ep0, QSCRATCH VBUS override, run) and presents a CDC-ECM USB Ethernet device (VID:PID 1209:0001). OBSERVED:
+
+- The PC enumerated it (`enp0s20f0u1`, MAC 02:00:5e:77:ee:01) and NetworkManager's existing `sweet-usb-log` profile
+  brought up 192.168.7.1/24. The phone reported "PC CONNECTED AFTER 7986 MS", DSTS speed 0 (= high speed), 2 bus
+  resets during enumeration.
+- `tools/usblog.py` received the complete log (1,288 bytes incl. the replay from the start of the ring).
+- `ping 192.168.7.2`: 3/3 replies, rtt 0.22-0.26 ms.
+- The phone keeps servicing USB after the test (halt loop polls), so the log can be fetched at any time until reset.
+
 ## 2026-12-01: guitar plug (AB13X) on the development PC
 
 Setup: the user's guitar → passive guitar adapter → the AB13X USB-C plug → PC USB-C port. Recorded with

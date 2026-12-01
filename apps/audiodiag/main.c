@@ -22,6 +22,7 @@
 #include "../../platform/adspedge.h"
 #include "../../platform/qrtr.h"
 #include "../../audio/sweet_apr.h"
+#include "../../platform/usbnet.h"
 
 #ifndef BUILD_ID
 #define BUILD_ID "unknown"
@@ -185,6 +186,15 @@ void main(uint64_t dtb)
 	head("SWEETONE3K AUDIODIAG (M5B) STAGES 1+2\n");
 	kprintf("BUILD %s\n", BUILD_ID);
 
+	/* USB log first: the PC (tools/usblog.py) receives everything printed from here on. */
+	int us = usbnet_start();
+	uint64_t tu = ticks();
+	while (us == 0 && !usbnet_ready() && ms_since(tu) < 15000)
+		usbnet_poll();
+	const struct usbnet_stats *ust = usbnet_stats();
+	kprintf("USB LOG: START %d, %s AFTER %lu MS (SPEED %u, RESETS %u)\n", us,
+		usbnet_ready() ? "PC CONNECTED" : "NO PC", ms_since(tu), ust->speed, ust->resets);
+
 	struct initrd rd = { 0, 0 };
 	if (fdt_walk((const void *)dtb, fdt_initrd, &rd) < 0 || rd.end <= rd.start)
 		fail("NO RAMDISK IN /CHOSEN", 0);
@@ -226,7 +236,7 @@ void main(uint64_t dtb)
 	uint64_t t0 = ticks();
 	uint32_t v = 0, last = 0xffffffffu;
 	while (ms_since(t0) < 2000 && !(adsp_state(&v) == 0 && (v & 2)))
-		;
+		usbnet_poll();
 	kprintf("SLAVE-KERNEL %x AFTER %lu MS\n", v, ms_since(t0));
 	if (!(v & 2) || (v & 1))
 		fail("ADSP NOT READY", (long)v);
@@ -235,7 +245,7 @@ void main(uint64_t dtb)
 	head("STAGE 2: GLINK / QRTR / APR (TIME IN MS)\n");
 	t0 = ticks();
 	while (!glink_remote_ready() && ms_since(t0) < 10000)
-		;
+		usbnet_poll();
 	if (!glink_remote_ready())
 		fail("NO GLINK RX FIFO (ITEM 480)", 0);
 	edge_set_rx(qrtr_rx, apr_rx);
@@ -280,8 +290,10 @@ void main(uint64_t dtb)
 		kprintf("RESULT: APR CHANNEL OPEN, NO STATE ANSWER (RX %u)\n", apr_rx_count);
 	else
 		kprintf("RESULT: NO APR CHANNEL IN 60 S\n");
+	fb_color(C_WHITE);
+	kprintf("USB LOG: %lu BYTES SENT, RX %u TX %u FRAMES\n", ust->log_bytes, ust->rx_frames, ust->tx_frames);
 	fb_color(C_GREEN);
-	fb_puts("PLEASE PHOTOGRAPH THIS SCREEN.\n");
+	fb_puts(usbnet_ready() ? "LOG IS ON THE PC.\n" : "NO USB LOG: PLEASE PHOTOGRAPH THIS SCREEN.\n");
 	halt_for_fastboot();
 }
 

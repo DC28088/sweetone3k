@@ -74,6 +74,24 @@ static const char font[][7][6] = {
 	{ ".###.", "#...#", "#.###", "#.#.#", "#.###", "#....", ".###." }, /* @ */
 };
 
+/* Console log ring: everything printed is kept here too, for platform/usbnet.c to send. */
+#define LOG_RING (256u * 1024u)
+static char log_ring[LOG_RING];
+static uint64_t log_pos;
+extern void usbnet_poll(void);
+
+uint32_t log_read(uint64_t *pos, char *out, uint32_t max)
+{
+	if (log_pos - *pos > LOG_RING)
+		*pos = log_pos - LOG_RING;	/* overrun: skip to the oldest byte still held */
+	uint32_t n = 0;
+	while (*pos < log_pos && n < max)
+		out[n++] = log_ring[(*pos)++ % LOG_RING];
+	return n;
+}
+
+int log_pending(uint64_t pos) { return pos < log_pos; }
+
 static unsigned cur_row, cur_col;
 static uint32_t cur_fg = C_WHITE;
 
@@ -129,8 +147,10 @@ static void newline(void)
 
 void fb_putc(char c)
 {
+	log_ring[log_pos++ % LOG_RING] = c;
 	if (c == '\n') {
 		newline();
+		usbnet_poll();
 		return;
 	}
 	if (cur_col >= COLS)

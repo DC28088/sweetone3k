@@ -10,3 +10,4 @@
 *.img
 *.simg
 *.log
+__pycache__/

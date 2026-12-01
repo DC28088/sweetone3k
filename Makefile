@@ -28,7 +28,7 @@ CHECK_RELOCS = bad=$$($(READELF) -rW $@ | grep -E '^[0-9a-f]+ ' | grep -v R_AARC
 	[ "$$bad" = 0 ] || { echo "error: $$bad non-RELATIVE dynamic relocations in $@" >&2; exit 1; }; \
 	echo "relocs: $$($(READELF) -rW $@ | grep -c R_AARCH64_RELATIVE || true) RELATIVE"
 
-PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c
+PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c platform/usbnet.c
 BOOTDIAG_SRC := apps/bootdiag/main.c $(PLATFORM_SRC)
 
 .PHONY: all bootdiag enginetest audiodiag clean

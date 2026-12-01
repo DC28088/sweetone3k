@@ -8,6 +8,7 @@
 #include "pas.h"
 #include "qmp.h"
 #include "sys.h"
+#include "usbnet.h"
 
 #define SCM_PIL(cmd)	(0x42000000UL | (2u << 8) | (cmd))
 
@@ -141,6 +142,7 @@ int pas_load(const struct pas_args *a, struct pas_report *rep)
 		if (memsz > filesz)
 			zero_out(pa + filesz, memsz - filesz);
 		rep->segments++;
+		usbnet_poll();
 	}
 	dsb();
 	rep->copy_ms = ms_since(t0);

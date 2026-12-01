@@ -5,11 +5,14 @@
 #define RESTART_BOOTLOADER	0x77665500U
 #define PS_HOLD			0x0c264000UL
 
+extern void usbnet_poll(void);
+extern void usbnet_flush(unsigned ms);
+
 void delay_ms(unsigned ms)
 {
 	uint64_t end = ticks() + tick_hz() / 1000 * ms;
 	while (ticks() < end)
-		;
+		usbnet_poll();
 }
 
 void reboot_to_fastboot(void)
@@ -31,7 +34,7 @@ void halt_for_fastboot(void)
 	fb_color(C_YELLOW);
 	fb_puts("HOLD POWER + VOL-DOWN FOR FASTBOOT\n");
 	for (;;)
-		__asm__ volatile("wfe");
+		usbnet_poll();	/* keep the USB log alive (no-op without USB) */
 }
 
 void exception(uint64_t type, uint64_t esr, uint64_t elr, uint64_t far, uint64_t spsr, uint64_t mpidr)

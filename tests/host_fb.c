@@ -4,6 +4,7 @@
 #include <stdint.h>
 uint32_t *host_fb;
 static int render(const char *out);
+void usbnet_poll(void) {}
 #include "../platform/fb.h"
 int main(int argc, char **argv)
 {

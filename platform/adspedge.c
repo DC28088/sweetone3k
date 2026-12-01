@@ -8,6 +8,7 @@
 #include "fb.h"
 #include "glink.h"
 #include "sys.h"
+#include "usbnet.h"
 #include <string.h>
 
 #define NCHAN		8
@@ -289,6 +290,7 @@ void edge_poll(unsigned ms)
 	do {
 		while (pump_one() > 0)
 			;
+		usbnet_poll();
 	} while (ms_since(t0) < ms);
 }
 
