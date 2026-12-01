@@ -15,19 +15,26 @@ BUILD_ID := $(shell git rev-parse --short HEAD 2>/dev/null || echo nocommit)$(sh
 
 CFLAGS := -std=c11 -O2 -ffreestanding -nostdlib -fno-pic -fno-pie -mcmodel=small -mgeneral-regs-only \
 	-mstrict-align -fno-stack-protector -fno-common -Wall -Wextra -Werror -DBUILD_ID='"$(BUILD_ID)"'
-LDFLAGS := -static -nostdlib -no-pie -T boot/link.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N
+LDFLAGS := -static-pie -nostdlib -Wl,--no-dynamic-linker -Wl,-z,norelro -Wl,-z,notext -T boot/link.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N
 
 # Same boot.img v2 layout as the image proven on sweet by the ios-sweet shim.
 BOOTIMG_ARGS := --header_version 2 --base 0 --kernel_offset 0x8000 --ramdisk_offset 0x1000000 \
 	--tags_offset 0x100 --dtb_offset 0x1f00000 --pagesize 4096 --os_version 17.0.0 \
 	--os_patch_level 2035-06 --cmdline "console=null"
 
-PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c libc-min/string.c
+# The image runs wherever ABL loads it: the only dynamic relocations allowed are R_AARCH64_RELATIVE (applied by
+# boot/start.S at entry).
+CHECK_RELOCS = bad=$$($(READELF) -rW $@ | grep -E '^[0-9a-f]+ ' | grep -v R_AARCH64_NONE | grep -vc R_AARCH64_RELATIVE || true); \
+	[ "$$bad" = 0 ] || { echo "error: $$bad non-RELATIVE dynamic relocations in $@" >&2; exit 1; }; \
+	echo "relocs: $$($(READELF) -rW $@ | grep -c R_AARCH64_RELATIVE || true) RELATIVE"
+
+PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c
 BOOTDIAG_SRC := apps/bootdiag/main.c $(PLATFORM_SRC)
 
-.PHONY: all bootdiag clean
-all: bootdiag
+.PHONY: all bootdiag enginetest clean
+all: bootdiag enginetest
 bootdiag: $(BUILD)/bootdiag/boot.img
+enginetest: $(BUILD)/enginetest/boot.img
 
 $(BUILD)/bootdiag/start.o: boot/start.S
 	@mkdir -p $(dir $@)
@@ -40,10 +47,8 @@ $(BUILD)/bootdiag/%.o: %.c
 BOOTDIAG_OBJ := $(BUILD)/bootdiag/start.o $(patsubst %.c,$(BUILD)/bootdiag/%.o,$(BOOTDIAG_SRC))
 
 $(BUILD)/bootdiag/image.elf: $(BOOTDIAG_OBJ) boot/link.ld
-	@# The image runs wherever ABL loads it: C objects must not contain absolute addresses.
-	@n=$$($(READELF) -r $(filter-out %/start.o,$(BOOTDIAG_OBJ)) | grep -c ABS64 || true); \
-	 [ "$$n" = 0 ] || { echo "error: $$n absolute relocations in C objects" >&2; exit 1; }
 	$(CC) $(CFLAGS) $(LDFLAGS) $(BOOTDIAG_OBJ) -o $@
+	@$(CHECK_RELOCS)
 
 $(BUILD)/bootdiag/Image: $(BUILD)/bootdiag/image.elf
 	$(OBJCOPY) -O binary $< $@
@@ -57,6 +62,52 @@ $(BUILD)/ramdisk-empty.gz: tools/mkramdisk.py
 $(BUILD)/bootdiag/boot.img: $(BUILD)/bootdiag/Image $(BUILD)/ramdisk-empty.gz
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing (stock DTB from the phone's boot.img; see docs)" >&2; exit 1; }
 	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
+	sha256sum $@ | tee $@.sha256
+
+# ---- enginetest (M4): TONE3000 A2-Full golden test on the phone ----
+ENGINE  := third_party/tone3000-embedded
+ET      := $(BUILD)/enginetest
+# Code that uses FP/NEON: no -mgeneral-regs-only. Engine flags as upstream's A76 benchmark (-O3 -ffast-math
+# -mcpu=cortex-a76), block hint and max block 48. Third-party code is not built with -Werror.
+FPCFLAGS := $(filter-out -mgeneral-regs-only -O2 -Werror,$(CFLAGS)) -O3 -mcpu=cortex-a76 -ffast-math \
+	-DNAM_A2FULL_MAX_BUFFER_SIZE=48 -DNAM_A2FULL_BLOCK_HINT=48 \
+	-Ilibc-min/include -I$(ENGINE)/engines/cortex-a76/a2full -I$(ENGINE)/namb
+ET_PLAT_SRC := $(PLATFORM_SRC)
+ET_FP_SRC   := apps/enginetest/main.c $(ENGINE)/engines/cortex-a76/a2full/nam_a2full.c $(ENGINE)/namb/namb_reader.c
+ET_PLAT_OBJ := $(patsubst %.c,$(ET)/%.o,$(ET_PLAT_SRC))
+ET_FP_OBJ   := $(patsubst %.c,$(ET)/%.o,$(ET_FP_SRC))
+ET_OBJ      := $(ET)/start.o $(ET_PLAT_OBJ) $(ET_FP_OBJ)
+
+$(ET)/start.o: boot/start.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(ET_PLAT_OBJ): $(ET)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(ET)/apps/enginetest/main.o: apps/enginetest/main.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FPCFLAGS) -Werror -c $< -o $@
+$(filter-out $(ET)/apps/%,$(ET_FP_OBJ)): $(ET)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FPCFLAGS) -c $< -o $@
+
+$(ET)/image.elf: $(ET_OBJ) boot/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) $(ET_OBJ) -o $@
+	@$(CHECK_RELOCS)
+
+$(ET)/Image: $(ET)/image.elf
+	$(OBJCOPY) -O binary $< $@
+	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
+
+# Payload = the boot image's ramdisk (uncompressed): the example capture and upstream's golden vectors.
+$(ET)/payload.bin: tools/mkpayload.py $(ENGINE)/weights/a2full.namb $(ENGINE)/test/golden_input.raw $(ENGINE)/test/golden_a2full_output.raw
+	@mkdir -p $(dir $@)
+	$(PYTHON) -I tools/mkpayload.py $@ a2full.namb=$(ENGINE)/weights/a2full.namb \
+		golden_input.raw=$(ENGINE)/test/golden_input.raw golden_a2full_output.raw=$(ENGINE)/test/golden_a2full_output.raw
+
+$(ET)/boot.img: $(ET)/Image $(ET)/payload.bin
+	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
+	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(ET)/payload.bin --dtb $(STOCK_DTB) -o $@
 	sha256sum $@ | tee $@.sha256
 
 clean:

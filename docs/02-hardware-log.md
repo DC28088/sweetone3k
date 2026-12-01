@@ -68,6 +68,46 @@ Image `13bbe51c…`. OBSERVED (screen photo): all values as in the second boot, 
   the secure firmware). Next test: start cpu7 **first**, and keep every core parked in `wfe` instead of CPU_OFF (the
   runtime's real mode).
 
+## 2026-12-01: M3 `bootdiag` fourth boot (`25834db-dirty`: cpu7 first, cores parked)
+
+Image `b733eb39…`. OBSERVED (screen photo): order cpu7, cpu6, cpu1-5, each parked in `wfe` (no CPU_OFF):
+
+| Core | Result |
+| --- | --- |
+| cpu7 | Kryo Gold `0x51df804e`, `MPIDR 0x81000700`, 299 MHz, up in 11 ms, PSCI state 0 (ON) |
+| cpu6 | Kryo Gold, `0x81000600`, 299 MHz, 11 ms, ON |
+| cpu1-5 | Kryo Silver, 1497 MHz, 10 ms, ON |
+
+- **All 8 cores run our code.** cpu7 fails only when started after cpu6 turned off (boots 2 and 3). INFERENCE: a
+  gold-cluster power-down/up path in the secure firmware. Runtime rule: start the cores once, park them, never
+  CPU_OFF.
+
+## 2026-12-01: M4 `enginetest`: TONE3000 A2-Full engine on the phone, golden test PASSES
+
+Image `f071e4b6…` (build `25834db-dirty`): `tone-3000/embedded` v2.0.0 (`b84b60c6`, unmodified) cortex-a76 A2-Full
+engine, `-O3 -mcpu=cortex-a76 -ffast-math`, `NAM_A2FULL_MAX_BUFFER_SIZE=48`, `BLOCK_HINT=48`; upstream's
+`weights/a2full.namb` (12,146 weights) over `test/golden_input.raw` (96,000 frames, 2 s), compared with
+`test/golden_a2full_output.raw` (NeuralAmpModelerCore). Pass = max abs error ≤ 1e-4 × reference peak (upstream's
+selftest rule). MMU on (`SCTLR 0x00c0180d`), payload copied to `0x1_0000_0000`. OBSERVED (screen photo):
+
+| Run | Result | Max abs error | ESR | Cycles/sample | One 48-frame block (budget 1000 µs) |
+| --- | --- | --- | --- | --- | --- |
+| cpu0 Kryo Silver (A55) @ 1497 MHz, block 48 | **PASS** | 4.17e-07 | −133.7 dB | 9,451 | 303.0 µs |
+| cpu0, block 16 | **PASS** | 4.17e-07 | −133.7 dB | 10,538 | 337.8 µs |
+| cpu0, block 1 | **PASS** | 4.17e-07 | −133.7 dB | 37,702 | 1208.8 µs (over budget) |
+| **cpu6 Kryo Gold (A76) @ 299 MHz, block 48** | **PASS** | 4.17e-07 | −133.7 dB | **2,759** | 442.9 µs |
+
+- The genuine A2-Full engine runs on the phone with NeuralAmpModelerCore-equivalent output (upstream reports
+  ≈ −134 dB on its reference hardware).
+- A76 cost: 2,759 cycles/sample vs upstream's 1,981 on RK3588 (+39 %). INFERENCE, not measured: A2-Full's ~267 KB
+  state does not fit this A76's private L2, and/or a single cold pass vs upstream's best-of-7. To be measured
+  again at full clock.
+- Real time: at 299 MHz the A76 already needs only ~44 % of a 1 ms block. ESTIMATE at 2304 MHz (same cycles per
+  sample): ~57 µs per 48-frame block (~6 %). The A55 at 1497 MHz manages ~30 % at block 48.
+- Also proven on hardware: PIE self-relocation at entry (10 RELATIVE fixups from `namb_reader.c`'s string table),
+  the MMU (image block WB, framebuffer NC, upper bank WB) and secondary-core MMU entry, FP/NEON at EL1, and a raw
+  (uncompressed) ramdisk payload at `0x85537000`.
+
 ## 2026-12-01: guitar plug (AB13X) on the development PC
 
 Setup: the user's guitar → passive guitar adapter → the AB13X USB-C plug → PC USB-C port. Recorded with

@@ -1,0 +1,3 @@
+[submodule "third_party/tone3000-embedded"]
+	path = third_party/tone3000-embedded
+	url = https://github.com/tone-3000/embedded

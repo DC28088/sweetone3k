@@ -135,7 +135,9 @@ void secondary_main(uint64_t idx)
 	dsb();
 	m->state = 1;
 	dsb();
-	smc4(PSCI_CPU_OFF, 0, 0, 0);
+	/* Parked, not CPU_OFF (third boot: cpu7 stayed ON_PENDING after cpu6 had turned off). */
+	for (;;)
+		__asm__ volatile("wfe");
 }
 
 void main(uint64_t dtb)
@@ -188,15 +190,17 @@ void main(uint64_t dtb)
 	kprintf("CPU0 %lu CYCLES  = %u MHZ\n", cyc, mhz(cyc, span));
 
 	fb_color(C_GREEN);
-	fb_puts("\nSECONDARY CORES (PSCI CPU_ON, THEN CPU_OFF)\n");
+	fb_puts("\nSECONDARY CORES (CPU7 FIRST, PARKED)\n");
 	fb_color(C_WHITE);
 	/*
-	 * 2026-12-01 first run: cpu7 gave no answer within 200 ms while cpu6 (same cluster) had just called CPU_OFF.
-	 * Now: one core at a time (wait until PSCI AFFINITY_INFO says OFF before the next CPU_ON), 2 s answer timeout,
-	 * and the PSCI state of any core that does not answer.
+	 * Boot 3: cores started one at a time with CPU_OFF in between; cpu7 never answered (PSCI state 2, ON_PENDING).
+	 * Boot 4 (this one): cpu7 FIRST, then cpu6, then the A55s, and every core stays parked in WFE (no CPU_OFF),
+	 * as ios-sweet's XNU did when it ran all eight cores.
 	 */
 	uint64_t ms = tick_hz() / 1000;
-	for (unsigned i = 1; i < 8; i++) {
+	const unsigned order[7] = { 7, 6, 1, 2, 3, 4, 5 };
+	for (unsigned n = 0; n < 7; n++) {
+		unsigned i = order[n];
 		uint64_t target = (uint64_t)i << 8;
 		int64_t before = smc4(PSCI_AFFINITY_INFO, target, 0, 0);
 		uint64_t t0 = ticks();
@@ -204,21 +208,15 @@ void main(uint64_t dtb)
 		while (r == 0 && !mbox[i].state && ticks() - t0 < 2000 * ms)
 			;
 		uint64_t t_up = ticks() - t0;
+		int64_t st = smc4(PSCI_AFFINITY_INFO, target, 0, 0);
 		if (r != 0) {
 			kprintf("CPU%u CPU_ON FAILED %ld (STATE BEFORE %ld)\n", i, r, before);
-			continue;
+		} else if (!mbox[i].state) {
+			kprintf("CPU%u NO ANSWER IN 2 S, PSCI STATE %ld\n", i, st);
+		} else {
+			kprintf("CPU%u %s %u MHZ\n", i, core_name(mbox[i].midr), mhz(mbox[i].cycles, mbox[i].span));
+			kprintf("  MIDR %lx MP %lx UP %lu MS STATE %ld\n", mbox[i].midr, mbox[i].mpidr, t_up / ms, st);
 		}
-		if (!mbox[i].state) {
-			kprintf("CPU%u NO ANSWER IN 2 S, PSCI STATE %ld\n", i, smc4(PSCI_AFFINITY_INFO, target, 0, 0));
-			continue;
-		}
-		uint64_t t1 = ticks();
-		int64_t st;
-		while ((st = smc4(PSCI_AFFINITY_INFO, target, 0, 0)) != 1 && ticks() - t1 < 500 * ms)
-			;
-		kprintf("CPU%u %s %u MHZ\n", i, core_name(mbox[i].midr), mhz(mbox[i].cycles, mbox[i].span));
-		kprintf("  MIDR %lx MP %lx UP %lu MS %s\n", mbox[i].midr, mbox[i].mpidr, t_up / ms,
-			st == 1 ? "OFF OK" : "NOT OFF");
 	}
 
 	fb_color(C_GREEN);
