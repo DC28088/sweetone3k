@@ -20,6 +20,7 @@ Build: `git submodule update --init`, then `make bootdiag` or `make enginetest` 
 
 Live log: run `tools/usblog.py` on the PC (no sudo; it uses the NetworkManager profile `sweet-usb-log`), then
 `fastboot boot` an image that calls `usbnet_start()` (currently `audiodiag`). Logs are written to `local/logs/`.
+With `--reboot-when-done` the tool sends the phone back to fastboot after the test (hands-free test loop).
 
 Hardware knowledge comes from the separate ios-sweet project, used as a read-only reference.
 

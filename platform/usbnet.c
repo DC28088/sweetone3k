@@ -73,7 +73,7 @@
 static uint8_t dma[0x4000] __attribute__((aligned(4096)));
 
 static struct {
-	int started, in_poll, configured, data_alt, tx_busy, host_seen;
+	int started, in_poll, configured, data_alt, tx_busy, host_seen, reboot_req;
 	enum { EP0_SETUP, EP0_DATA, EP0_WAIT_STATUS2, EP0_WAIT_STATUS3, EP0_STATUS } state;
 	int data_in;
 	uint32_t evt_pos;
@@ -359,6 +359,12 @@ static void rx_frame(const uint8_t *f, uint32_t len)
 		memcpy(u.host_mac, f + 6, 6);
 		u.host_seen = 1;
 	}
+	if (ip[9] == 17 && tot >= ihl + 8 + 15) {	/* UDP command to port 5141 */
+		const uint8_t *ud = ip + ihl;
+		static const char cmd[] = "reboot-fastboot";
+		if (ud[2] == 0x14 && ud[3] == 0x15 && !memcmp(ud + 8, cmd, sizeof(cmd) - 1))
+			u.reboot_req = 1;
+	}
 	if (ip[9] == 1 && tot >= ihl + 8 && ip[ihl] == 8 && !u.tx_busy) {	/* ping */
 		uint8_t *o = dma + D_TX;
 		memcpy(o, f, 14 + tot);
@@ -535,6 +541,7 @@ int usbnet_start(void)
 	return (drd(DSTS) & DSTS_DEVCTRLHLT) ? -5 : 0;
 }
 
+int usbnet_reboot_requested(void) { return u.reboot_req; }
 int usbnet_ready(void) { return u.started && u.configured && u.data_alt == 1 && u.host_seen; }
 const struct usbnet_stats *usbnet_stats(void) { return &u.st; }
 

@@ -180,6 +180,23 @@ ep0, QSCRATCH VBUS override, run) and presents a CDC-ECM USB Ethernet device (VI
 - `ping 192.168.7.2`: 3/3 replies, rtt 0.22-0.26 ms.
 - The phone keeps servicing USB after the test (halt loop polls), so the log can be fetched at any time until reset.
 
+## 2026-12-01: hands-free test loop: reboot to fastboot on a USB command
+
+Image `e873c276…` (`d12ce11-dirty`). `reboot_to_fastboot()` now does what ios-sweet's working `sweetreboot fastboot`
+does: PM6150 `PON_SOFT_RB_SPARE` (SPMI SID 0, 0x88f) read-modify-write with reason "bootloader" (2 << 1), IMEM
+`restart_reason` = 0x77665500, PSCI SYSTEM_RESET. The PC triggers it with UDP "reboot-fastboot" to 192.168.7.2:5141
+(`tools/usblog.py --reboot-when-done` sends it after the test's last line). OBSERVED:
+
+```text
+REBOOT TO FASTBOOT: PON SPARE 0 -> 4 (READ BACK 4; RC 0 0 0), IMEM 77665500
+usblog: fastboot back
+```
+
+- SPMI arbiter v5 access from bare metal works (APID lookup, EE-0 ownership check, write channel, observer read).
+- The phone returned to ABL fastboot without anyone touching it: a test cycle is now `usblog.py --reboot-when-done`
+  + `fastboot boot`. (First attempt: the PC-side command failed with ENETUNREACH while NetworkManager re-activated
+  the profile; the tool now retries for 10 s.)
+
 ## 2026-12-01: guitar plug (AB13X) on the development PC
 
 Setup: the user's guitar → passive guitar adapter → the AB13X USB-C plug → PC USB-C port. Recorded with
