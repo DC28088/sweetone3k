@@ -302,6 +302,8 @@ static int stage3p(void)
 				sec[nsec].fifo_min, sec[nsec].fifo_max, sec[nsec].peak_in, sec[nsec].writes, sec[nsec].done,
 				sec[nsec].pad, sec[nsec].trim);
 			fb_color(C_WHITE);
+			if (nsec % 10 == 9)
+				rpc_line();
 			if (nsec + 1 < PT_SECS) {
 				nsec++;
 				sec[nsec].fifo_min = 0xffff;

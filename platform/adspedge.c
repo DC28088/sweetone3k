@@ -37,8 +37,8 @@ struct chan {
 static struct chan ch[NCHAN];
 static int nch;
 static uint32_t our_iid = 100;
-static struct chan *ipcrtr, *apr_chan;
-static edge_rx_fn qrtr_cb, apr_cb;
+static struct chan *ipcrtr, *apr_chan, *rpc_chan;
+static edge_rx_fn qrtr_cb, apr_cb, rpc_cb;
 static uint64_t t_start;
 
 static uint64_t now_ms(void) { return ms_since(t_start); }
@@ -172,6 +172,8 @@ static int pump_one(void)
 				ipcrtr = c;
 			else if (!strcmp(c->name, "apr_audio_svc"))
 				apr_chan = c;
+			else if (!strcmp(c->name, "fastrpcglink-apps-dsp"))
+				rpc_chan = c;
 		}
 		break;
 	case GLINK_CMD_CLOSE:
@@ -237,6 +239,8 @@ static int pump_one(void)
 				qrtr_cb(c->rx, c->rx_have);
 			else if (c == apr_chan && apr_cb)
 				apr_cb(c->rx, c->rx_have);
+			else if (c == rpc_chan && rpc_cb)
+				rpc_cb(c->rx, c->rx_have);
 			c->rx_have = 0;
 		}
 		break;
@@ -299,6 +303,9 @@ int edge_ipcrtr_up(void) { return ipcrtr && ipcrtr->up; }
 int edge_apr_up(void) { return apr_chan && apr_chan->up; }
 int edge_ipcrtr_send(const void *pkt, size_t n) { return chan_send(ipcrtr, pkt, n); }
 int edge_apr_send(const void *pkt, size_t n) { return chan_send(apr_chan, pkt, n); }
+void edge_set_rpc_rx(edge_rx_fn rpc) { rpc_cb = rpc; }
+int edge_rpc_up(void) { return rpc_chan && rpc_chan->up; }
+int edge_rpc_send(const void *pkt, size_t n) { return chan_send(rpc_chan, pkt, n); }
 uint64_t edge_ms(void) { return now_ms(); }
 
 void edge_summary(void)

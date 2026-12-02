@@ -31,6 +31,8 @@
 #include "../../audio/sweet_pcm.h"
 #include "../../platform/smmu.h"
 #include "../../platform/usbnet.h"
+#include "../../platform/fastrpc.h"
+#include "../../platform/sensorfs.h"
 
 #ifndef BUILD_ID
 #define BUILD_ID "unknown"
@@ -39,7 +41,9 @@
 #define PAS_ADSP	1
 #define ADSP_PA		0x95700000UL
 #define ADSP_SIZE	0x02600000UL
-#define META_PA		0x80180000UL	/* scratch in our own 2 MB load block (ABL put the image at 0x80080000) */
+/* PAS metadata scratch (ELF + program headers + hash segment, ~9 KB): in our image, so it cannot collide with it */
+static uint8_t pas_meta[0x10000] __attribute__((aligned(4096)));
+#define META_PA		((uint64_t)(uintptr_t)pas_meta)
 #define SMP2P_OUT	429
 #define SMP2P_IN	443
 #define SMP2P_MAGIC	0x504d5324u
@@ -441,6 +445,51 @@ static long afe_cmd(const uint8_t *b, size_t n, const char *what)
 	return r;
 }
 
+/* Apps SMMU reachable and sane: BCM votes SN15 + CN0 first (ios-sweet 0149), probe reads on a spare core, a
+ * 200-read stability check, the geometry. Once per boot; 0 = banks may be programmed. */
+static int smmu_rc = 1;
+
+static int smmu_ready(void)
+{
+	if (smmu_rc <= 0)
+		return smmu_rc;
+	if (bcm_vote("SN15") || bcm_vote("CN0"))
+		return smmu_rc = -1;
+	edge_poll(50);				/* ios-sweet 0149 waited 50 ms between the votes and the first read */
+	static const uint64_t pa[4] = { 0x15182000UL, 0x15000000UL, 0x15000020UL, 0x15000024UL };
+	uint32_t pv[4] = { 0 };
+	int got = probe_reads(1, pa, 4, pv, 300);
+	for (int i = 0; i < got; i++)
+		kprintf("%5lu   %lx = %x\n", edge_ms(), pa[i], pv[i]);
+	if (got != 4) {
+		/* second try on a fresh core: more of the path voted (system NoC, gem NoC), longer settle */
+		bcm_vote("SN0");
+		bcm_vote("SH0");
+		bcm_vote("SN1");
+		edge_poll(200);
+		got = probe_reads(2, pa + 1, 1, pv, 300);
+		if (got == 1)
+			kprintf("%5lu   %lx = %x (AFTER SN0/SH0/SN1)\n", edge_ms(), pa[1], pv[0]);
+		return smmu_rc = -1;			/* even if it answered now: stop here, nothing else this boot */
+	}
+	int rrret = -9;
+	int rrr = run_on_core(SMMU_CORE, job_reread, 0, 600, &rrret);
+	kprintf("%5lu SMMU REREAD ON CPU%u: %u OF 200 READS, LAST %x AT %lu MS INTO THE JOB%s\n", edge_ms(), SMMU_CORE,
+		rr.n, rr.last, rr.n ? (unsigned long)((rr.t_last - rr.t0) / (tick_hz() / 1000)) : 0ul,
+		rrr ? " - STALLED" : "");
+	if (rrr)
+		return smmu_rc = -1;
+	struct smmu_info si = { 0 };
+	int pr = -9;
+	if (run_on_core(SMMU_CORE, job_probe, &si, 300, &pr))
+		return smmu_rc = -1;
+	kprintf("%5lu SMMU: SCR0 %x ID0 %x ID1 %x: %u SMRS %u CBS PAGE-COUNT %u (%d)\n", edge_ms(), si.scr0, si.id0,
+		si.id1, si.nsmr, si.ncb, si.npage, pr);
+	if (pr)
+		return smmu_rc = -1;
+	return smmu_rc = 0;
+}
+
 /* Headphone output up to a mapped ASM buffer: codec init (digital volume digital_db), AFE CDC_DMA_RX_0 48 kHz
  * 16-bit stereo started, HPH powered, bus votes, apps-SMMU bank for SID 0x1b21 mapping pcm_mem at PCM_IOVA.
  * Returns 0, or where it stopped: 1 L15A, 2 AFE (nothing powered), 3 SMMU (output already powered down again). */
@@ -477,40 +526,8 @@ static int out_up(int digital_db)
 	hph_power_up();
 	hph_status();
 
-	/* apps SMMU: bus votes first (ios-sweet 0149), then a translating bank for SID 0x1b21 */
-	if (bcm_vote("SN15") || bcm_vote("CN0"))
-		goto off;
-	edge_poll(50);				/* ios-sweet 0149 waited 50 ms between the votes and the first read */
-	static const uint64_t pa[4] = { 0x15182000UL, 0x15000000UL, 0x15000020UL, 0x15000024UL };
-	uint32_t pv[4] = { 0 };
-	int got = probe_reads(1, pa, 4, pv, 300);
-	for (int i = 0; i < got; i++)
-		kprintf("%5lu   %lx = %x\n", edge_ms(), pa[i], pv[i]);
-	if (got != 4) {
-		/* second try on a fresh core: more of the path voted (system NoC, gem NoC), longer settle */
-		bcm_vote("SN0");
-		bcm_vote("SH0");
-		bcm_vote("SN1");
-		edge_poll(200);
-		got = probe_reads(2, pa + 1, 1, pv, 300);
-		if (got == 1)
-			kprintf("%5lu   %lx = %x (AFTER SN0/SH0/SN1)\n", edge_ms(), pa[1], pv[0]);
-		goto off;			/* even if it answered now: stop here, nothing else this boot */
-	}
-	int rrret = -9;
-	int rrr = run_on_core(SMMU_CORE, job_reread, 0, 600, &rrret);
-	kprintf("%5lu SMMU REREAD ON CPU%u: %u OF 200 READS, LAST %x AT %lu MS INTO THE JOB%s\n", edge_ms(), SMMU_CORE,
-		rr.n, rr.last, rr.n ? (unsigned long)((rr.t_last - rr.t0) / (tick_hz() / 1000)) : 0ul,
-		rrr ? " - STALLED" : "");
-	if (rrr)
-		goto off;
-	struct smmu_info si = { 0 };
-	int pr = -9;
-	if (run_on_core(SMMU_CORE, job_probe, &si, 300, &pr))
-		goto off;
-	kprintf("%5lu SMMU: SCR0 %x ID0 %x ID1 %x: %u SMRS %u CBS PAGE-COUNT %u (%d)\n", edge_ms(), si.scr0, si.id0,
-		si.id1, si.nsmr, si.ncb, si.npage, pr);
-	if (pr)
+	/* apps SMMU (votes + probe once per boot), then a translating bank for SID 0x1b21 */
+	if (smmu_ready())
 		goto off;
 	dc_civac(pcm_mem, sizeof(pcm_mem));
 	dc_civac(smmu_tables, sizeof(smmu_tables));
@@ -540,6 +557,53 @@ static uint32_t out_fault(void)
 	kprintf("%5lu SMMU CB%d: FSR %x FAR %lx FSYNR0 %x\n", edge_ms(), out_mp.cb, fault_job.fsr, fault_job.far,
 		fault_job.fsynr);
 	return fault_job.fsr;
+}
+
+/* ---- FastRPC: root PD + sensors PD listeners, so the sensors PD finishes its init (its dog otherwise kills the
+ * ADSP ~40 s after boot). The DSP sees the buffer through a translating bank for SID 0x1b23 (fastrpc's stream). ---- */
+#define RPC_IOVA	0x80000000ul
+#define RPC_ALIAS	(3ul << 32)		/* stream bits of SID 0x1b23 */
+static uint8_t rpc_dma[FASTRPC_DMA_SIZE] __attribute__((aligned(FASTRPC_DMA_SIZE)));
+static uint8_t rpc_tables[3 * 4096] __attribute__((aligned(4096)));
+static int rpc_rc = -99;
+
+static void rpc_rx(const uint8_t *p, size_t n) { fastrpc_rx(p, n); }
+
+static int rpc_up(void)
+{
+	uint64_t sz;
+	uint32_t mode;
+	if (sfs_stat("/vendor/etc/sensors/config", &sz, &mode)) {
+		kprintf("%5lu RPC: NO SENSOR FILES IN THE PAYLOAD, NOT STARTED\n", edge_ms());
+		return rpc_rc = -1;
+	}
+	if (!edge_rpc_up()) {
+		kprintf("%5lu RPC: FASTRPCGLINK-APPS-DSP NOT OPEN\n", edge_ms());
+		return rpc_rc = -2;
+	}
+	if (smmu_ready())
+		return rpc_rc = -3;
+	struct smmu_map mp = { 0x1b23, RPC_IOVA, RPC_ALIAS, (uintptr_t)rpc_dma, FASTRPC_DMA_SIZE,
+			       (uintptr_t)rpc_tables, -1, -1, 0, 0 };
+	int mr = -9;
+	if (run_on_core(SMMU_CORE, job_map, &mp, 500, &mr) || mr) {
+		kprintf("%5lu RPC: SMMU MAP FOR 1B23 FAILED (%d)\n", edge_ms(), mr);
+		return rpc_rc = -4;
+	}
+	kprintf("%5lu SMMU: SID 1B23 %lx(+%lx) -> %lx: CB %d SMR %d (%x / %x)\n", edge_ms(), RPC_IOVA, RPC_ALIAS,
+		(uint64_t)(uintptr_t)rpc_dma, mp.cb, mp.smr, mp.smr_val, mp.s2cr_val);
+	edge_set_rpc_rx(rpc_rx);
+	return rpc_rc = fastrpc_start(edge_rpc_send, rpc_dma, RPC_IOVA | RPC_ALIAS, 1);
+}
+
+static void rpc_line(void)
+{
+	struct fastrpc_state f;
+	fastrpc_state(&f);
+	const struct sfs_stats *fs = sfs_stats();
+	kprintf("%5lu RPC: ROOT %s %u, SENSORS %s %u; %u FILE CALLS, %u ERRORS; %u WRITES, %u PERSIST FILES\n",
+		edge_ms(), fastrpc_state_name(f.root), f.root_calls, fastrpc_state_name(f.sns), f.sns_calls, f.std_calls,
+		f.errors, fs->writes, fs->persist_files);
 }
 
 /* Send whatever the PCM sequencer has ready (setup/teardown commands and due writes). */
@@ -638,6 +702,7 @@ void main(uint64_t dtb)
 	int nf = payload_check(pl, rd.end - rd.start);
 	if (nf < 0)
 		fail("PAYLOAD", nf);
+	sfs_init(pl);
 	struct payload_file mdt;
 	if (payload_find(pl, "adsp.mdt", &mdt))
 		fail("ADSP.MDT NOT IN PAYLOAD", 0);
@@ -715,12 +780,24 @@ void main(uint64_t dtb)
 
 	int s3 = -1, s3b = -1;
 	if (apr_state == 1 && !fatal) {
+		head("STAGE 2R: FASTRPC (ROOT + SENSORS PD LISTENERS)\n");
+		int rr = rpc_up();
+		kprintf("%5lu RPC: START %d\n", edge_ms(), rr);
+		t0 = ticks();
+		while (!rr && ms_since(t0) < 3000)
+			edge_poll(5);		/* attach + listener setup, first file calls */
+		rpc_line();
 		head("STAGE 3A: DIGITAL CODEC, SOUNDWIRE, WCD9375 ID\n");
 		s3 = stage3a();
 		kprintf("%5lu STAGE 3A: %d OF 7 STEPS\n", edge_ms(), s3);
 		t0 = ticks();
+		uint64_t t_rpc = ticks();
 		while (ms_since(t0) < 10000) {	/* ADSP watch; also lets its services settle (ios-sweet waits 15 s) */
 			edge_poll(5);
+			if (ms_since(t_rpc) >= 2000) {
+				t_rpc = ticks();
+				rpc_line();
+			}
 			if (adsp_state(&v) == 0 && v != last) {
 				kprintf("%5lu SLAVE-KERNEL %x%s\n", edge_ms(), v, v & 1 ? " ERR-FATAL" : "");
 				last = v;
@@ -742,9 +819,19 @@ void main(uint64_t dtb)
 			kprintf("%5lu STAGE 3B: %d OF 6 STEPS\n", edge_ms(), s3b);
 #endif
 		}
+		/* watch the ADSP after the codec work: 5 s, or until 90 s after its boot while FastRPC serves (the sensors
+		 * PD dog fired ~40 s after boot without it, passthru run 1) */
 		t0 = ticks();
-		while (ms_since(t0) < 5000) {	/* watch the ADSP for 5 s after the codec work */
+		unsigned watch_ms = 5000;
+		if (rpc_rc == 0 && edge_ms() < 90000 && !fatal)
+			watch_ms = (unsigned)(90000 - edge_ms());
+		uint64_t t_rl = ticks();
+		while (ms_since(t0) < watch_ms && !fatal) {
 			edge_poll(5);
+			if (ms_since(t_rl) >= 10000) {
+				t_rl = ticks();
+				rpc_line();
+			}
 			if (adsp_state(&v) == 0 && v != last) {
 				kprintf("%5lu SLAVE-KERNEL %x%s\n", edge_ms(), v, v & 1 ? " ERR-FATAL" : "");
 				last = v;
@@ -757,6 +844,8 @@ void main(uint64_t dtb)
 	}
 
 	edge_summary();
+	rpc_line();
+	fastrpc_summary();
 	kprintf("QRTR: HELLO %u LOOKUPS %u SERVERS %u PDM %u TFTP %u\n", qrtr_stats.hello, qrtr_stats.lookups,
 		qrtr_stats.servers, qrtr_stats.pd_lookups, qrtr_stats.tftp_requests);
 	int ok = apr_state == 1 && !fatal && !qrtr_stats.pd_failures;

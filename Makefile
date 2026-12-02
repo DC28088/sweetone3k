@@ -121,9 +121,16 @@ AD          := $(BUILD)/audiodiag
 ADSP_FW     ?= local/adsp
 AD_SRC      := apps/audiodiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/qmp.c platform/pas.c \
 	platform/glink.c platform/adspedge.c platform/qrtr.c audio/sweet_apr.c audio/lpass_cdc.c \
-	audio/hph.c audio/sweet_pcm.c platform/smmu.c
+	audio/hph.c audio/sweet_pcm.c platform/smmu.c platform/fastrpc.c platform/sensorfs.c
 AD_OBJ      := $(AD)/start.o $(patsubst %.c,$(AD)/%.o,$(AD_SRC))
 ADSP_FILES   = $(sort $(wildcard $(ADSP_FW)/adsp.mdt $(ADSP_FW)/adsp.b[0-9][0-9]))
+# The phone's own vendor sensor files (local only, never committed): served to the ADSP over reverse FastRPC.
+# /vendor/etc/sensors/X -> payload "s/X", /vendor/lib/rfsa/adsp/X -> "d/X" (platform/sensorfs.c).
+SNS_DIR     ?= local/sensors/vendor
+SNS_ETC      = $(sort $(shell find $(SNS_DIR)/etc/sensors -type f 2>/dev/null))
+SNS_LIB      = $(sort $(shell find $(SNS_DIR)/lib/rfsa/adsp -type f 2>/dev/null))
+SNS_SPECS    = $(foreach f,$(SNS_ETC),$(patsubst $(SNS_DIR)/etc/sensors/%,s/%,$(f))=$(f)) \
+	$(foreach f,$(SNS_LIB),$(patsubst $(SNS_DIR)/lib/rfsa/adsp/%,d/%,$(f))=$(f))
 
 $(AD)/start.o: boot/start.S
 	@mkdir -p $(dir $@)
@@ -140,10 +147,11 @@ $(AD)/Image: $(AD)/image.elf
 	$(OBJCOPY) -O binary $< $@
 	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
 
-$(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES)
+$(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES) $(SNS_ETC) $(SNS_LIB)
 	@test -f $(ADSP_FW)/adsp.mdt || { echo "error: $(ADSP_FW)/adsp.mdt missing (ADSP firmware, local only)" >&2; exit 1; }
+	@test -d $(SNS_DIR)/etc/sensors || echo "warning: $(SNS_DIR) missing: no sensor files, the ADSP's sensor PD will kill it after ~40 s" >&2
 	@mkdir -p $(dir $@)
-	$(PYTHON) -I tools/mkpayload.py $@ $(foreach f,$(ADSP_FILES),$(notdir $(f))=$(f))
+	@$(PYTHON) -I tools/mkpayload.py $@ $(foreach f,$(ADSP_FILES),$(notdir $(f))=$(f)) $(SNS_SPECS) | tail -n 3
 
 $(AD)/boot.img: $(AD)/Image $(AD)/payload.bin
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }

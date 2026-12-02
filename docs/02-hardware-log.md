@@ -606,3 +606,34 @@ OTG: BEGIN 0, VBUS ON 13737 MS, OFF BECAUSE ADSP FATAL, RESTORED YES; 1497 POLLS
   Earlier audiodiag runs ended before 40 s, so they never met it.
 - After the fatal: AFE stop timed out (-1), the teardown could not complete, VBUS off and registers restored, PC log
   back.
+
+## 2026-12-02: sensors PD fix (FastRPC listeners + vendor sensor files): ADSP alive past 90 s, registry rebuilt
+
+Image `29d7de2e…` (uncommitted; `make audiodiag`, hands-free): after APR answers, SID 0x1b23 gets a translating
+bank for a 512 KB FastRPC buffer (IOVA 0x80000000 | 3 << 32), then `platform/fastrpc.c` (port of ios-sweet 0010
+step 6) attaches the root PD, opens/registers/inits its adsp_default_listener, then the same for the sensors PD,
+and serves their apps_std calls from `platform/sensorfs.c`: the phone's /vendor/etc/sensors (119 files) and
+/vendor/lib/rfsa/adsp (35 libraries) packed into the payload from local/sensors (never committed; checked against
+ios-sweet's device SHA-256 list), fixed soc0 values (hw_platform SWEET, soc_id 365, ...) and a RAM /persist/sensors.
+Stage 3b tone as before, then the ADSP watched until 90 s after boot. OBSERVED:
+
+```text
+ 4063 SMMU: SID 1B23 80000000(+300000000) -> 80200000: CB 4 SMR 6 (80001b23 / 4)
+RPC: ROOT PD ATTACH -> 0 ... LISTENER INIT2 -> 0, SERVING
+RPC: SENSORS PD ATTACH -> 0 ... LISTENER INIT2 -> 0, SERVING
+17638 SMMU: SID 1B21 a0000000(+100000000) -> 80283000: RC 0 CB 5 SMR 7 (80001b21 / 5)
+22664 PCM: DONE FAILED 0 STATUS 0 SENT 300 COMPLETED 300 MAPPED 0 STREAM 0 COPP 0
+62840 RPC: ROOT SERVING 2, SENSORS SERVING 1364; 1362 FILE CALLS, 11 ERRORS; 358 WRITES, 158 PERSIST FILES
+90011 RPC: ROOT SERVING 2, SENSORS SERVING 1364; ... (unchanged since ~60 s)
+RPC: APPS_STD: fclose x249 fread x179 fwrite x358 fopen_with_env x252 opendir x2 closedir x2 readdir x61 stat x60 frename x199
+SFS: 256 OPENS (5 FAILED), ... PERSIST 158 FILES 54285 BYTES, POOL 350208 OF 3145728
+SFS: 5 MISSING: .../lowi//lowi_lp.conf (all five ADSP_LIBRARY_PATH directories)
+RESULT: TONE PLAYED THROUGH THE HEADPHONE PATH: 300/300 BUFFERS, NO DSP OR SMMU FAULT
+```
+
+- **No ERR-FATAL in 90 s** (SLAVE-KERNEL stayed 6); without the listeners the sensors PD dog fired at ~40 s.
+- The sensors PD rebuilt its registry in RAM in ~55 s (158 files; ios-sweet's rebuild: 157 files, 399 writes) and
+  then went quiet. The 11 errors: 10 stats of the not-yet-existing sns_reg_version (expected on a fresh registry)
+  and lowi_lp.conf (not in the vendor set; also absent in ios-sweet's pull).
+- Both apps-SMMU banks coexist (1b23 on CB 4, 1b21 on CB 5); the tone is unchanged.
+- The registry is rebuilt on every boot (RAM persist); ~1.4 k reverse calls, cheap.
