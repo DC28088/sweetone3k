@@ -30,7 +30,7 @@ static void p32(uint8_t *p,uint32_t x){p16(p,x);p16(p+2,x>>16);}
 static uint32_t g32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
 void sweet_pcm_init(struct sweet_pcm *s,uint64_t dsp,uint16_t port,uint16_t port_index)
 {
-    memset(s,0,sizeof(*s));s->dsp=dsp;s->port=port;s->port_index=port_index;s->token=0x140000;s->limit=SWEET_PCM_LIMIT;
+    memset(s,0,sizeof(*s));s->dsp=dsp;s->port=port;s->port_index=port_index;s->token=0x140000;s->limit=SWEET_PCM_LIMIT;s->max_inflight=SWEET_PCM_SLOTS;
     if(!dsp || (dsp&4095u) || dsp>UINT64_MAX-SWEET_PCM_MAP_BYTES){s->failed=s->done=1;s->status=1;}
 }
 int sweet_pcm_set_limit(struct sweet_pcm *s,unsigned periods)
@@ -82,6 +82,7 @@ size_t sweet_pcm_next(struct sweet_pcm *s,uint8_t *out,size_t cap,uint64_t now)
     case P_RUN:return pack(s,out,cap,now,ASM,STREAM,RUN,p,12);
     case P_PLAY:{
         if(s->sent==s->limit){if(s->inflight)return 0;s->step=P_PAUSE;continue;}
+        if(s->inflight>=s->max_inflight)return 0;
         unsigned slot=0;while(slot<SWEET_PCM_SLOTS && (s->busy&(1u<<slot)))++slot;
         if(slot==SWEET_PCM_SLOTS)return 0;
         uint64_t a=s->dsp+(uint64_t)slot*SWEET_PCM_STRIDE;
@@ -142,4 +143,18 @@ int sweet_pcm_receive(struct sweet_pcm *s,const uint8_t *packet,size_t n)
     if(s->step==P_UNMAP)s->mapped=0;
     if(!s->failed)s->status=0;
     s->waiting=0;++s->step;return 1;
+}
+int sweet_pcm_free_slot(const struct sweet_pcm *s)
+{
+    if(s->done || s->waiting || s->step!=P_PLAY || s->sent==s->limit || s->inflight>=s->max_inflight)return -1;
+    unsigned slot=0;while(slot<SWEET_PCM_SLOTS && (s->busy&(1u<<slot)))++slot;
+    return slot==SWEET_PCM_SLOTS?-1:(int)slot;
+}
+int sweet_pcm_streaming(const struct sweet_pcm *s)
+{
+    return !s->done && s->step==P_PLAY;
+}
+void sweet_pcm_stop(struct sweet_pcm *s)
+{
+    if(s->step<=P_PLAY)s->limit=s->sent;
 }

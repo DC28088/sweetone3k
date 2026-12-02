@@ -441,14 +441,25 @@ static long afe_cmd(const uint8_t *b, size_t n, const char *what)
 	return r;
 }
 
-/* Returns the number of steps passed; 6 = tone played to the end with every buffer consumed. */
-static int stage3b(void)
+/* Headphone output up to a mapped ASM buffer: codec init (digital volume digital_db), AFE CDC_DMA_RX_0 48 kHz
+ * 16-bit stereo started, HPH powered, bus votes, apps-SMMU bank for SID 0x1b21 mapping pcm_mem at PCM_IOVA.
+ * Returns 0, or where it stopped: 1 L15A, 2 AFE (nothing powered), 3 SMMU (output already powered down again). */
+static struct smmu_map out_mp;
+
+static void out_down(void)
+{
+	uint8_t b[64];
+	hph_power_down();
+	afe_cmd(b, sweet_apr_afe_port(b, sizeof(b), 0, ++token3, 0, AFE_PORT_ID_RX_CODEC_DMA_RX_0), "CDC DMA RX0 STOP");
+}
+
+static int out_up(int digital_db)
 {
 	uint8_t b[128];
 	if (vrm_on("ldoa15", 1800, 7))		/* WCD937x cdc-vdd-buck (on demand in the driver) */
-		return 0;
+		return 1;
 	udelay(250);
-	struct hph_cfg hc = { tx.dev_num, rx.dev_num, -20 };
+	struct hph_cfg hc = { tx.dev_num, rx.dev_num, digital_db };
 	hph_codec_init(&hc);
 
 	/* AFE: CDC_DMA_RX_0 48 kHz 16-bit stereo, mask 0x3 (RX0, RX1), then port start */
@@ -458,10 +469,10 @@ static int stage3b(void)
 		r = afe_cmd(b, sweet_apr_afe_cdc_dma_config_v3(b, sizeof(b), 0, ++token3,
 				AFE_PORT_ID_RX_CODEC_DMA_RX_0, 48000, 16, 2, 0x3), "CDC DMA RX0 CONFIG V3");
 	if (r)
-		return 1;
+		return 2;
 	if (afe_cmd(b, sweet_apr_afe_port(b, sizeof(b), 0, ++token3, 1, AFE_PORT_ID_RX_CODEC_DMA_RX_0),
 		    "CDC DMA RX0 START"))
-		return 1;
+		return 2;
 
 	hph_power_up();
 	hph_status();
@@ -501,20 +512,8 @@ static int stage3b(void)
 		si.id1, si.nsmr, si.ncb, si.npage, pr);
 	if (pr)
 		goto off;
-	/* 1 kHz sine, peak 1640 (-26 dBFS), both channels; 480 frames per slot = whole cycles */
-	static const int16_t sine[48] = { 0, 214, 424, 628, 820, 998, 1160, 1301, 1420, 1515, 1584, 1626, 1640, 1626,
-		1584, 1515, 1420, 1301, 1160, 998, 820, 628, 424, 214, 0, -214, -424, -628, -820, -998, -1160, -1301,
-		-1420, -1515, -1584, -1626, -1640, -1626, -1584, -1515, -1420, -1301, -1160, -998, -820, -628, -424,
-		-214 };
 	dc_civac(pcm_mem, sizeof(pcm_mem));
 	dc_civac(smmu_tables, sizeof(smmu_tables));
-	for (unsigned slot = 0; slot < SWEET_PCM_SLOTS; slot++)
-		for (unsigned f = 0; f < SWEET_PCM_PERIOD / 4; f++) {
-			uint16_t v = (uint16_t)sine[f % 48];
-			uint8_t *q = pcm_mem + slot * SWEET_PCM_STRIDE + f * 4;
-			q[0] = q[2] = (uint8_t)v;
-			q[1] = q[3] = (uint8_t)(v >> 8);
-		}
 	struct smmu_map mp = { 0x1b21, PCM_IOVA, PCM_ALIAS, (uintptr_t)pcm_mem, SWEET_PCM_MAP_BYTES,
 			       (uintptr_t)smmu_tables, -1, -1, 0, 0 };
 	int mr = -9;
@@ -522,8 +521,62 @@ static int stage3b(void)
 		goto off;
 	kprintf("%5lu SMMU: SID 1B21 %lx(+%lx) -> %lx: RC %d CB %d SMR %d (%x / %x)\n", edge_ms(), PCM_IOVA,
 		PCM_ALIAS, (uint64_t)(uintptr_t)pcm_mem, mr, mp.cb, mp.smr, mp.smr_val, mp.s2cr_val);
+	out_mp = mp;
 	if (mr)
 		goto off;
+	return 0;
+off:
+	out_down();
+	return 3;
+}
+
+/* SMMU fault status of the PCM bank; returns FSR (0 also when it could not be read). */
+static uint32_t out_fault(void)
+{
+	fault_job.cb = out_mp.cb;
+	int fr = -9;
+	if (run_on_core(SMMU_CORE, job_fault, 0, 300, &fr) || fr)
+		return 0;
+	kprintf("%5lu SMMU CB%d: FSR %x FAR %lx FSYNR0 %x\n", edge_ms(), out_mp.cb, fault_job.fsr, fault_job.far,
+		fault_job.fsynr);
+	return fault_job.fsr;
+}
+
+/* Send whatever the PCM sequencer has ready (setup/teardown commands and due writes). */
+static void pcm_pump(void)
+{
+	uint8_t b[128];
+	sweet_pcm_poll(&pcm, edge_ms());
+	for (unsigned i = 0; i < SWEET_PCM_SLOTS; i++) {
+		size_t n = sweet_pcm_next(&pcm, b, sizeof(b), edge_ms());
+		if (!n)
+			break;
+		if (edge_apr_send(b, n)) {
+			sweet_pcm_abort(&pcm, 0xfffffffdu);
+			break;
+		}
+	}
+}
+
+#ifndef AUDIODIAG_PASSTHRU
+/* Returns the number of steps passed; 6 = tone played to the end with every buffer consumed. */
+static int stage3b(void)
+{
+	/* 1 kHz sine, peak 1640 (-26 dBFS), both channels; 480 frames per slot = whole cycles */
+	static const int16_t sine[48] = { 0, 214, 424, 628, 820, 998, 1160, 1301, 1420, 1515, 1584, 1626, 1640, 1626,
+		1584, 1515, 1420, 1301, 1160, 998, 820, 628, 424, 214, 0, -214, -424, -628, -820, -998, -1160, -1301,
+		-1420, -1515, -1584, -1626, -1640, -1626, -1584, -1515, -1420, -1301, -1160, -998, -820, -628, -424,
+		-214 };
+	for (unsigned slot = 0; slot < SWEET_PCM_SLOTS; slot++)
+		for (unsigned f = 0; f < SWEET_PCM_PERIOD / 4; f++) {
+			uint16_t v = (uint16_t)sine[f % 48];
+			uint8_t *q = pcm_mem + slot * SWEET_PCM_STRIDE + f * 4;
+			q[0] = q[2] = (uint8_t)v;
+			q[1] = q[3] = (uint8_t)(v >> 8);
+		}
+	int u = out_up(-20);
+	if (u)
+		return u - 1;			/* 0 L15A, 1 AFE, 2 SMMU (as before the split) */
 
 	/* ASM/ADM: map, open, COPP on CDC_DMA_RX_0, route, format, run, 300 x 10 ms writes, teardown */
 	sweet_pcm_init(&pcm, PCM_IOVA | PCM_ALIAS, AFE_PORT_ID_RX_CODEC_DMA_RX_0, AFE_PORT_INDEX_RX_CODEC_DMA_RX_0);
@@ -533,16 +586,7 @@ static int stage3b(void)
 	uint64_t t = ticks();
 	while (!pcm.done && ms_since(t) < 15000) {
 		edge_poll(1);
-		sweet_pcm_poll(&pcm, edge_ms());
-		for (unsigned i = 0; i < SWEET_PCM_SLOTS; i++) {
-			size_t n = sweet_pcm_next(&pcm, b, sizeof(b), edge_ms());
-			if (!n)
-				break;
-			if (edge_apr_send(b, n)) {
-				sweet_pcm_abort(&pcm, 0xfffffffdu);
-				break;
-			}
-		}
+		pcm_pump();
 		if (pcm.step != last_step) {
 			kprintf("%5lu PCM: STEP %u SENT %u DONE %u HANDLE %x COPP %u STATUS %x%s\n", edge_ms(), pcm.step,
 				pcm.sent, pcm.completed, pcm.handle, pcm.copp, pcm.status, pcm.adm_default ? " (DEFAULT TOPO)" : "");
@@ -553,19 +597,9 @@ static int stage3b(void)
 	kprintf("%5lu PCM: %s FAILED %u STATUS %x SENT %u COMPLETED %u MAPPED %u STREAM %u COPP %u\n", edge_ms(),
 		pcm.done ? "DONE" : "TIMEOUT", pcm.failed, pcm.status, pcm.sent, pcm.completed, pcm.mapped,
 		pcm.stream_open, pcm.copp_open);
-	uint32_t fsr = 0, fsynr = 0;
-	uint64_t far = 0;
-	fault_job.cb = mp.cb;
-	int fr = -9;
-	if (!run_on_core(SMMU_CORE, job_fault, 0, 300, &fr) && !fr) {
-		fsr = fault_job.fsr;
-		far = fault_job.far;
-		fsynr = fault_job.fsynr;
-		kprintf("%5lu SMMU CB%d: FSR %x FAR %lx FSYNR0 %x\n", edge_ms(), mp.cb, fsr, far, fsynr);
-	}
+	uint32_t fsr = out_fault();
 	hph_status();
-	hph_power_down();
-	afe_cmd(b, sweet_apr_afe_port(b, sizeof(b), 0, ++token3, 0, AFE_PORT_ID_RX_CODEC_DMA_RX_0), "CDC DMA RX0 STOP");
+	out_down();
 	if (!pcm.done || pcm.failed)
 		return 3;
 	if (pcm.completed != 300)
@@ -573,16 +607,19 @@ static int stage3b(void)
 	if (fsr & ~0x400u)			/* bit 10 is the FSR format field, not a fault (ios-sweet) */
 		return 5;
 	return 6;
-off:
-	hph_power_down();
-	afe_cmd(b, sweet_apr_afe_port(b, sizeof(b), 0, ++token3, 0, AFE_PORT_ID_RX_CODEC_DMA_RX_0), "CDC DMA RX0 STOP");
-	return 2;
 }
+#else
+#include "passthru.c"
+#endif
 
 void main(uint64_t dtb)
 {
 	fb_clear(C_BLACK);
+#ifdef AUDIODIAG_PASSTHRU
+	head("SWEETONE3K PASSTHRU (M5C): GUITAR (AB13X, USB) -> HEADPHONES, CLEAN\n");
+#else
 	head("SWEETONE3K AUDIODIAG (M5B) STAGES 1+2+3A+3B\n");
+#endif
 	kprintf("BUILD %s\n", BUILD_ID);
 
 	/* USB log first: the PC (tools/usblog.py) receives everything printed from here on. */
@@ -694,9 +731,16 @@ void main(uint64_t dtb)
 			}
 		}
 		if (s3 == 7 && !fatal) {
+#ifdef AUDIODIAG_PASSTHRU
+			head("STAGE 3P: PASSTHROUGH (AB13X -> HEADPHONES, 60 S)\n");
+			int p3 = stage3p();
+			kprintf("%5lu STAGE 3P: RC %d\n", edge_ms(), p3);
+			s3b = p3 == 0 ? 6 : 100 + p3;
+#else
 			head("STAGE 3B: HEADPHONE TONE (1 KHZ, QUIET, 3 S)\n");
 			s3b = stage3b();
 			kprintf("%5lu STAGE 3B: %d OF 6 STEPS\n", edge_ms(), s3b);
+#endif
 		}
 		t0 = ticks();
 		while (ms_since(t0) < 5000) {	/* watch the ADSP for 5 s after the codec work */
@@ -718,9 +762,13 @@ void main(uint64_t dtb)
 	int ok = apr_state == 1 && !fatal && !qrtr_stats.pd_failures;
 	fb_color(ok ? C_GREEN : C_RED);
 	if (ok && s3 == 7 && s3b == 6)
+#ifdef AUDIODIAG_PASSTHRU
+		kprintf("RESULT: PASSTHROUGH RAN 60 S: GUITAR -> HEADPHONES, NO DSP FAULT\n");
+#else
 		kprintf("RESULT: TONE PLAYED THROUGH THE HEADPHONE PATH: 300/300 BUFFERS, NO DSP OR SMMU FAULT\n");
+#endif
 	else if (ok && s3 == 7)
-		kprintf("RESULT: WCD9375 FOUND; STAGE 3B STOPPED AFTER STEP %d, NO DSP FAULT\n", s3b);
+		kprintf("RESULT: WCD9375 FOUND; STAGE 3B/3P STOPPED: %d, NO DSP FAULT\n", s3b);
 	else if (ok)
 		kprintf("RESULT: ADSP RUNNING, NO FAULT; STAGE 3A STOPPED AFTER STEP %d\n", s3);
 	else if (apr_state == 1)

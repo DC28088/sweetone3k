@@ -18,6 +18,7 @@ struct sweet_pcm {
     uint32_t token, pending_op, handle, copp, status;
     uint64_t dsp, deadline;
     unsigned busy,adm_default;
+    unsigned max_inflight; /* writes queued at the DSP at once (latency); SWEET_PCM_SLOTS by default */
     uint32_t write_token[SWEET_PCM_SLOTS];
     uint16_t port, port_index;  /* AFE port the COPP opens on, and its q6afe index (ADM open token) */
 };
@@ -30,4 +31,9 @@ size_t sweet_pcm_next(struct sweet_pcm *s,uint8_t *out,size_t cap,uint64_t now);
 int sweet_pcm_receive(struct sweet_pcm *s,const uint8_t *packet,size_t n);
 void sweet_pcm_abort(struct sweet_pcm *s,uint32_t status);
 void sweet_pcm_poll(struct sweet_pcm *s,uint64_t now);
+/* SweetOne3K streaming: the slot the next WRITE will use (fill it first), or -1 if no write is due now. */
+int sweet_pcm_free_slot(const struct sweet_pcm *s);
+int sweet_pcm_streaming(const struct sweet_pcm *s);	/* in the write phase (writes go out only when filled) */
+/* Stop after the queued writes complete, then the usual teardown (pause, close, ADM close, unmap). */
+void sweet_pcm_stop(struct sweet_pcm *s);
 #endif

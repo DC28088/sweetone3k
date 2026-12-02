@@ -575,3 +575,34 @@ RESULT: VBUS STEP OK: SINK DETECTED, VBUS ON 16198 MS, OFF BECAUSE HOST STEP DON
 - VBUS was on for 16.2 s in total and everything was restored; the PC log came back.
 - Not yet measured: the round-trip latency budget, longer runs (minutes), and the AB13X clock drift against the
   ADSP playback clock (needs both running at once).
+
+## 2026-12-02: M5c `passthru` run 1: guitar -> headphones streams cleanly for 9.5 s, then the ADSP's sensor PD dog fires
+
+Image `12cbfd2c…` (uncommitted; `make passthru`): audiodiag stages 1-3a + `out_up(-10 dB)` (headphone path, PCM
+buffer mapped) while the PC log is up; then PC out, source role + VBUS (`platform/otg.c`), xHCI host + AB13X capture
+(frame clock fix), FIFO -> ASM stream (480-frame periods, at most 3 queued, 960-sample prefill, 200 ms fade-in,
+mono duplicated to both channels). OBSERVED:
+
+```text
+14304 OUTPUT: 0 (0 = HEADPHONE PATH UP, PCM BUFFER MAPPED)
+30327 >>> PLAY! PASSTHROUGH FOR 60 S (CLEAN GUITAR, NO EFFECTS)
+31333 PT  0 S: FIFO 0..912 IN-PEAK 8203 WRITES 83 DONE 80 PAD 1632 TRIM 0
+32333 PT  1 S: FIFO 0..480 IN-PEAK 551 WRITES 100 DONE 100 PAD 0 TRIM 0
+...   (seconds 2-8 identical in shape: 100 writes, 100 done, FIFO 0..480, no padding, no trimming)
+REASON: err_qdi.c:1040:EF:sensor_process:0x1:TMR_CLNT_1:0xe5:dog_virtual_user.c:240:USER-PD DOG detects stalled initialization,
+OUT: 952 WRITES (3 QUEUED AT MOST), 456960 SAMPLES, 1632 PADDED, 0 TRIMMED; WRITE-DONE GAP 4743..11733 US; FIRST WRITE 217 MS AFTER THE FIRST PACKET; 9503 MS STREAMED
+OTG: BEGIN 0, VBUS ON 13737 MS, OFF BECAUSE ADSP FATAL, RESTORED YES; 1497 POLLS, SLOWEST 3772 US, READ ERRORS 0
+```
+
+- **The audio path works end to end**: 100 periods/s written and completed, WRITE_DONE every ~10 ms (4.7-11.7 ms),
+  no padding after the first second (1632 samples at the start only) and no trimming, so no measurable AB13X/codec
+  clock drift over 9 s. The FIFO swings 0..480 (it empties at each write: the ADSP takes a period as soon as one
+  is free). Capture had no bad completion codes.
+- **ADSP ERR-FATAL ~40 s after the ADSP booted**, not related to audio: the sensors user PD (`sensor_process`)
+  never finishes its initialization and its virtual dog kills the ADSP. Seen before in ios-sweet (NOTES 2026-11-05
+  and 2026-11-16): it needs a reverse-FastRPC listener (fastrpcglink-apps-dsp, translating SMMU bank for SID
+  0x1b23) that serves the sensor registry/config files; with the listener but no files it dies with SNS_REG_INIT
+  instead; with both (ios-sweet wland 0024 + the phone's /vendor sensor files) it ran with 0 ERR-FATAL.
+  Earlier audiodiag runs ended before 40 s, so they never met it.
+- After the fatal: AFE stop timed out (-1), the teardown could not complete, VBUS off and registers restored, PC log
+  back.

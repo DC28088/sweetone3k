@@ -31,9 +31,10 @@ CHECK_RELOCS = bad=$$($(READELF) -rW $@ | grep -E '^[0-9a-f]+ ' | grep -v R_AARC
 PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c platform/usbnet.c platform/spmi.c
 BOOTDIAG_SRC := apps/bootdiag/main.c $(PLATFORM_SRC)
 
-.PHONY: all bootdiag enginetest audiodiag usbdiag usbvbus usbhost usbclk clean
+.PHONY: all bootdiag enginetest audiodiag passthru usbdiag usbvbus usbhost usbclk clean
 all: bootdiag enginetest
 audiodiag: $(BUILD)/audiodiag/boot.img
+passthru: $(BUILD)/passthru/boot.img
 usbdiag: $(BUILD)/usbdiag/boot.img
 usbvbus: $(BUILD)/usbvbus/boot.img
 usbhost: $(BUILD)/usbhost/boot.img
@@ -145,6 +146,33 @@ $(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES)
 	$(PYTHON) -I tools/mkpayload.py $@ $(foreach f,$(ADSP_FILES),$(notdir $(f))=$(f))
 
 $(AD)/boot.img: $(AD)/Image $(AD)/payload.bin
+	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
+	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(AD)/payload.bin --dtb $(STOCK_DTB) -o $@
+	sha256sum $@ | tee $@.sha256
+
+# ---- passthru (M5c): audiodiag stages 1-3a + AB13X capture (VBUS, xHCI) -> headphones; same ADSP payload ----
+PT          := $(BUILD)/passthru
+PT_SRC      := $(AD_SRC) platform/xhci.c platform/otg.c
+PT_OBJ      := $(PT)/start.o $(patsubst %.c,$(PT)/%.o,$(PT_SRC))
+PTFLAGS     := -DAUDIODIAG_PASSTHRU=1 -DSPMI_ALLOW_OTG=1
+
+$(PT)/start.o: boot/start.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(patsubst %.c,$(PT)/%.o,$(PT_SRC)): $(PT)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(PTFLAGS) -c $< -o $@
+$(PT)/apps/audiodiag/main.o: apps/audiodiag/passthru.c
+
+$(PT)/image.elf: $(PT_OBJ) boot/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) $(PT_OBJ) -o $@
+	@$(CHECK_RELOCS)
+
+$(PT)/Image: $(PT)/image.elf
+	$(OBJCOPY) -O binary $< $@
+	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
+
+$(PT)/boot.img: $(PT)/Image $(AD)/payload.bin
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
 	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(AD)/payload.bin --dtb $(STOCK_DTB) -o $@
 	sha256sum $@ | tee $@.sha256
