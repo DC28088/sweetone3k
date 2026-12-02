@@ -125,6 +125,43 @@ size_t sweet_apr_afe_clock(uint8_t *out, size_t cap, uint16_t src_port, uint32_t
                           p, sizeof p);
 }
 
+static void put_cdc_dma_cfg(uint8_t *c, uint32_t rate, uint16_t bits, uint16_t channels, uint16_t mask)
+{
+    put32(c, 1);
+    put32(c + 4, rate);
+    put16(c + 8, bits);
+    put16(c + 10, 0);
+    put16(c + 12, channels);
+    put16(c + 14, mask);
+}
+
+size_t sweet_apr_afe_cdc_dma_config(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint16_t port_id,
+                                    uint32_t sample_rate, uint16_t bit_width, uint16_t channels, uint16_t ch_mask)
+{
+    uint8_t p[4 + 12 + 12 + 16] = { 0 };
+    uint8_t *ph = p + 16;
+    put16(p, port_id);
+    put16(p + 2, 12 + 16);
+    put32(ph, AFE_MODULE_AUDIO_DEV_INTERFACE);
+    put32(ph + 4, AFE_PARAM_ID_CODEC_DMA_CONFIG);
+    put16(ph + 8, 16);
+    put_cdc_dma_cfg(p + 28, sample_rate, bit_width, channels, ch_mask);
+    return sweet_apr_pack(out, cap, APR_MSG_TYPE_SEQ_CMD, APR_SVC_AFE, src_port, 0, token, AFE_PORT_CMD_SET_PARAM_V2,
+                          p, sizeof p);
+}
+
+size_t sweet_apr_afe_cdc_dma_config_v3(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint16_t port_id,
+                                       uint32_t sample_rate, uint16_t bit_width, uint16_t channels, uint16_t ch_mask)
+{
+    uint8_t p[4 + 12 + 4 + 16 + 16] = { 0 };
+    put16(p, port_id);
+    put32(p + 16, 16 + 16);
+    put_param_hdr_v3(p + 20, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_CODEC_DMA_CONFIG, 16);
+    put_cdc_dma_cfg(p + 36, sample_rate, bit_width, channels, ch_mask);
+    return sweet_apr_pack(out, cap, APR_MSG_TYPE_SEQ_CMD, APR_SVC_AFE, src_port, 0, token, AFE_PORT_CMD_SET_PARAM_V3,
+                          p, sizeof p);
+}
+
 size_t sweet_apr_afe_hw_vote(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint32_t block,
                              const char *client)
 {
@@ -138,17 +175,19 @@ size_t sweet_apr_afe_hw_vote(uint8_t *out, size_t cap, uint16_t src_port, uint32
 
 /*
  * The same two parameters with a param_hdr_v3 (module, instance_id 0, param, u32 size). Linux sends these
- * (AFE_PORT_CMD_SET_PARAM_V3 / AFE_SVC_CMD_SET_PARAM_V2) when the ADSP supports instance IDs; the header
- * is 4 bytes longer and the in-band payload_size counts only the packed header+data.
+ * (AFE_PORT_CMD_SET_PARAM_V3 / AFE_SVC_CMD_SET_PARAM_V2) when the ADSP supports instance IDs. Command layouts
+ * as apr_audio-v2.h afe_port_cmd_set_param_v3 / afe_svc_cmd_set_param_v2 (SweetOne3K fix 2026-12-02: the
+ * payload_size field follows mem_mapping_hdr; the ios-sweet original put it first; not exercised on hardware).
  */
 size_t sweet_apr_afe_i2s_config_v3(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint16_t port_id,
                                    uint32_t sample_rate, uint16_t bit_width, uint16_t sd_lines, uint16_t stereo)
 {
-    uint8_t p[4 + 12 + 16 + 20] = { 0 };
-    uint8_t *ph = p + 16, *cfg = p + 32;
+    /* struct afe_port_cmd_set_param_v3: u16 port_id, u16 reserved, mem_mapping_hdr (12), u32 payload_size */
+    uint8_t p[4 + 12 + 4 + 16 + 20] = { 0 };
+    uint8_t *cfg = p + 36;
     put16(p, port_id);
-    put16(p + 2, 16 + 20);
-    put_param_hdr_v3(ph, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, 20);
+    put32(p + 16, 16 + 20);
+    put_param_hdr_v3(p + 20, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, 20);
     put32(cfg, 1);
     put16(cfg + 4, bit_width);
     put16(cfg + 6, sd_lines);
@@ -162,10 +201,11 @@ size_t sweet_apr_afe_i2s_config_v3(uint8_t *out, size_t cap, uint16_t src_port, 
 size_t sweet_apr_afe_clock_v2(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint32_t clk_id,
                               uint32_t freq_hz, int enable)
 {
-    uint8_t p[4 + 12 + 16 + 20] = { 0 };
-    uint8_t *ph = p + 16, *c = p + 32;
-    put32(p, 16 + 20);
-    put_param_hdr_v3(ph, AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, 20);
+    /* struct afe_svc_cmd_set_param_v2: mem_mapping_hdr (12), u32 payload_size, then param_hdr_v3 + data */
+    uint8_t p[12 + 4 + 16 + 20] = { 0 };
+    uint8_t *c = p + 32;
+    put32(p + 12, 16 + 20);
+    put_param_hdr_v3(p + 16, AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, 20);
     put32(c, 1);
     put32(c + 4, clk_id);
     put32(c + 8, freq_hz);

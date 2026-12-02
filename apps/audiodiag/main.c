@@ -3,6 +3,8 @@
  * pd-mapper, ask APR (apr_audio_svc) for the ADSP state (AVCS GET_STATE; 1 = running), then (3a) bring the
  * digital codec up far enough to find the WCD9375 on SoundWire and read its chip ID. 3a enables clocks, the
  * codec's 1.8 V supply (L10A), its reset line and the SoundWire buses only: no amplifier, no analog output.
+ * 3b: codec DMA port, headphone path (class AB, quiet), apps-SMMU stream for the ADSP, and a 3 s 1 kHz tone
+ * through ASM/ADM (ios-sweet's sequencer): -26 dBFS samples at -20 dB digital volume.
  * Sequence as ios-sweet's wland `adsp` (OBSERVED working on sweet, READY after ~110-139 ms there):
  *   RPMh proxy votes lcx/lmx (top levels) -> SMP2P outbound item 429 ("master-kernel", "sleepstate" = awake)
  *   -> TrustZone PAS 1: init_image, mem_setup 0x95700000+0x2600000, segments, AOP load_state adsp, auth_and_reset
@@ -25,6 +27,9 @@
 #include "../../platform/qrtr.h"
 #include "../../audio/sweet_apr.h"
 #include "../../audio/lpass_cdc.h"
+#include "../../audio/hph.h"
+#include "../../audio/sweet_pcm.h"
+#include "../../platform/smmu.h"
 #include "../../platform/usbnet.h"
 
 #ifndef BUILD_ID
@@ -163,6 +168,9 @@ static void fail(const char *what, long code)
 static int apr_state = -1;
 static unsigned apr_rx_count;
 
+static struct sweet_pcm pcm;
+static int pcm_active;
+
 /* One outstanding synchronous APR command (stage 3). */
 static struct {
 	uint32_t token, opcode, rsp_opcode;
@@ -181,6 +189,13 @@ static void apr_rx(const uint8_t *p, size_t n)
 		return;
 	}
 	uint32_t op = 0, st = 0;
+	if (pcm_active) {
+		int r = sweet_pcm_receive(&pcm, p, n);
+		if (r < 0)
+			kprintf("%5lu PCM: RESPONSE REJECTED (STEP %u STATUS %x)\n", edge_ms(), pcm.step, pcm.status);
+		if (r)
+			return;
+	}
 	if (m.opcode == AVCS_CMDRSP_ADSP_EVENT_GET_STATE && m.payload_len >= 4) {
 		apr_state = (int)le32(m.payload);
 		kprintf("%5lu APR: ADSP STATE %d (%s)\n", edge_ms(), apr_state, apr_state == 1 ? "RUNNING" : "?");
@@ -265,6 +280,8 @@ static void show_swrm(const char *name, uintptr_t b)
 		swrm_rd(b, SWRM_MCP_SLV_STATUS), swrm_rd(b, SWRM_CMD_FIFO_STATUS));
 }
 
+static struct swrm_slave tx, rx;
+
 /* Returns the number of steps passed; 7 = chip ID read. */
 static int stage3a(void)
 {
@@ -323,7 +340,6 @@ static int stage3a(void)
 	lpi_pin(WCD937X_RESET_PIN, 2, 16, LPI_NO_PULL, 1);
 	show_pins("AFTER");
 	uint64_t t = ticks();
-	struct swrm_slave tx = { 0 }, rx = { 0 };
 	int ftx = -1, frx = -1;
 	while (ms_since(t) < 1000 && (ftx || frx)) {
 		edge_poll(5);
@@ -362,10 +378,211 @@ static int stage3a(void)
 	return 7;
 }
 
+/* ---- stage 3b: headphone tone ---- */
+
+static int probe_reads(unsigned core, const uint64_t *addr, unsigned n, uint32_t *val, unsigned timeout_ms);
+static int run_on_core(unsigned core, int (*fn)(void *), void *arg, unsigned timeout_ms, int *ret);
+
+/* apps-SMMU work runs on cpu1 (cpu0's reads of 0x15000000 hung in runs 1 and 2; cpu1's answered in run 2) */
+#define SMMU_CORE	1
+static int job_probe(void *a) { return smmu_probe(a); }
+/* sCR0 read every ~2 ms for 400 ms; cpu0 sees the progress even if a read never completes */
+static volatile struct { uint32_t n, last; uint64_t t0, t_last; } rr;
+static int job_reread(void *a)
+{
+	(void)a;
+	rr.t0 = ticks();
+	for (unsigned i = 0; i < 200; i++) {
+		uint64_t t = ticks();
+		rr.last = rd32(0x15000000UL);
+		rr.t_last = ticks();
+		dsb();
+		rr.n = i + 1;
+		dsb();
+		while (ticks() - t < tick_hz() / 500)
+			;
+	}
+	return 0;
+}
+static int job_map(void *a) { return smmu_map_adsp(a); }
+static struct { int cb; uint32_t fsr, fsynr; uint64_t far; } fault_job;
+static int job_fault(void *a)
+{
+	(void)a;
+	return smmu_fault(fault_job.cb, &fault_job.fsr, &fault_job.far, &fault_job.fsynr);
+}
+
+#define PCM_IOVA	0xa0000000ul
+#define PCM_ALIAS	(1ul << 32)		/* msm-audio-ion SID bits: 0x1b21 & 0xf */
+static uint8_t pcm_mem[SWEET_PCM_MAP_BYTES] __attribute__((aligned(4096)));
+static uint8_t smmu_tables[3 * 4096] __attribute__((aligned(4096)));
+
+static void dc_civac(const void *p, size_t n)
+{
+	for (uintptr_t a = (uintptr_t)p & ~63ul; a < (uintptr_t)p + n; a += 64)
+		__asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+	dsb();
+}
+
+static int bcm_vote(const char *name)
+{
+	uint32_t addr, aoff, alen;
+	if (rpmh_lookup(name, &addr, &aoff, &alen))
+		return -1;
+	int r = rpmh_write(addr, 1u << 30 | 1u << 29 | 1u << 14 | 1u, 200);	/* commit | valid | x 1 | y 1 */
+	kprintf("%5lu BCM %s @%x: VOTE 1/1 RC %d\n", edge_ms(), name, addr, r);
+	return r;
+}
+
+static long afe_cmd(const uint8_t *b, size_t n, const char *what)
+{
+	long r = apr_call(b, n, 0, 1000, 0);
+	kprintf("%5lu AFE %s: STATUS %ld\n", edge_ms(), what, r);
+	return r;
+}
+
+/* Returns the number of steps passed; 6 = tone played to the end with every buffer consumed. */
+static int stage3b(void)
+{
+	uint8_t b[128];
+	if (vrm_on("ldoa15", 1800, 7))		/* WCD937x cdc-vdd-buck (on demand in the driver) */
+		return 0;
+	udelay(250);
+	struct hph_cfg hc = { tx.dev_num, rx.dev_num, -20 };
+	hph_codec_init(&hc);
+
+	/* AFE: CDC_DMA_RX_0 48 kHz 16-bit stereo, mask 0x3 (RX0, RX1), then port start */
+	long r = afe_cmd(b, sweet_apr_afe_cdc_dma_config(b, sizeof(b), 0, ++token3, AFE_PORT_ID_RX_CODEC_DMA_RX_0,
+				48000, 16, 2, 0x3), "CDC DMA RX0 CONFIG V1");
+	if (r)
+		r = afe_cmd(b, sweet_apr_afe_cdc_dma_config_v3(b, sizeof(b), 0, ++token3,
+				AFE_PORT_ID_RX_CODEC_DMA_RX_0, 48000, 16, 2, 0x3), "CDC DMA RX0 CONFIG V3");
+	if (r)
+		return 1;
+	if (afe_cmd(b, sweet_apr_afe_port(b, sizeof(b), 0, ++token3, 1, AFE_PORT_ID_RX_CODEC_DMA_RX_0),
+		    "CDC DMA RX0 START"))
+		return 1;
+
+	hph_power_up();
+	hph_status();
+
+	/* apps SMMU: bus votes first (ios-sweet 0149), then a translating bank for SID 0x1b21 */
+	if (bcm_vote("SN15") || bcm_vote("CN0"))
+		goto off;
+	edge_poll(50);				/* ios-sweet 0149 waited 50 ms between the votes and the first read */
+	static const uint64_t pa[4] = { 0x15182000UL, 0x15000000UL, 0x15000020UL, 0x15000024UL };
+	uint32_t pv[4] = { 0 };
+	int got = probe_reads(1, pa, 4, pv, 300);
+	for (int i = 0; i < got; i++)
+		kprintf("%5lu   %lx = %x\n", edge_ms(), pa[i], pv[i]);
+	if (got != 4) {
+		/* second try on a fresh core: more of the path voted (system NoC, gem NoC), longer settle */
+		bcm_vote("SN0");
+		bcm_vote("SH0");
+		bcm_vote("SN1");
+		edge_poll(200);
+		got = probe_reads(2, pa + 1, 1, pv, 300);
+		if (got == 1)
+			kprintf("%5lu   %lx = %x (AFTER SN0/SH0/SN1)\n", edge_ms(), pa[1], pv[0]);
+		goto off;			/* even if it answered now: stop here, nothing else this boot */
+	}
+	int rrret = -9;
+	int rrr = run_on_core(SMMU_CORE, job_reread, 0, 600, &rrret);
+	kprintf("%5lu SMMU REREAD ON CPU%u: %u OF 200 READS, LAST %x AT %lu MS INTO THE JOB%s\n", edge_ms(), SMMU_CORE,
+		rr.n, rr.last, rr.n ? (unsigned long)((rr.t_last - rr.t0) / (tick_hz() / 1000)) : 0ul,
+		rrr ? " - STALLED" : "");
+	if (rrr)
+		goto off;
+	struct smmu_info si = { 0 };
+	int pr = -9;
+	if (run_on_core(SMMU_CORE, job_probe, &si, 300, &pr))
+		goto off;
+	kprintf("%5lu SMMU: SCR0 %x ID0 %x ID1 %x: %u SMRS %u CBS PAGE-COUNT %u (%d)\n", edge_ms(), si.scr0, si.id0,
+		si.id1, si.nsmr, si.ncb, si.npage, pr);
+	if (pr)
+		goto off;
+	/* 1 kHz sine, peak 1640 (-26 dBFS), both channels; 480 frames per slot = whole cycles */
+	static const int16_t sine[48] = { 0, 214, 424, 628, 820, 998, 1160, 1301, 1420, 1515, 1584, 1626, 1640, 1626,
+		1584, 1515, 1420, 1301, 1160, 998, 820, 628, 424, 214, 0, -214, -424, -628, -820, -998, -1160, -1301,
+		-1420, -1515, -1584, -1626, -1640, -1626, -1584, -1515, -1420, -1301, -1160, -998, -820, -628, -424,
+		-214 };
+	dc_civac(pcm_mem, sizeof(pcm_mem));
+	dc_civac(smmu_tables, sizeof(smmu_tables));
+	for (unsigned slot = 0; slot < SWEET_PCM_SLOTS; slot++)
+		for (unsigned f = 0; f < SWEET_PCM_PERIOD / 4; f++) {
+			uint16_t v = (uint16_t)sine[f % 48];
+			uint8_t *q = pcm_mem + slot * SWEET_PCM_STRIDE + f * 4;
+			q[0] = q[2] = (uint8_t)v;
+			q[1] = q[3] = (uint8_t)(v >> 8);
+		}
+	struct smmu_map mp = { 0x1b21, PCM_IOVA, PCM_ALIAS, (uintptr_t)pcm_mem, SWEET_PCM_MAP_BYTES,
+			       (uintptr_t)smmu_tables, -1, -1, 0, 0 };
+	int mr = -9;
+	if (run_on_core(SMMU_CORE, job_map, &mp, 500, &mr))
+		goto off;
+	kprintf("%5lu SMMU: SID 1B21 %lx(+%lx) -> %lx: RC %d CB %d SMR %d (%x / %x)\n", edge_ms(), PCM_IOVA,
+		PCM_ALIAS, (uint64_t)(uintptr_t)pcm_mem, mr, mp.cb, mp.smr, mp.smr_val, mp.s2cr_val);
+	if (mr)
+		goto off;
+
+	/* ASM/ADM: map, open, COPP on CDC_DMA_RX_0, route, format, run, 300 x 10 ms writes, teardown */
+	sweet_pcm_init(&pcm, PCM_IOVA | PCM_ALIAS, AFE_PORT_ID_RX_CODEC_DMA_RX_0, AFE_PORT_INDEX_RX_CODEC_DMA_RX_0);
+	sweet_pcm_set_limit(&pcm, 300);
+	pcm_active = 1;
+	unsigned last_step = 99;
+	uint64_t t = ticks();
+	while (!pcm.done && ms_since(t) < 15000) {
+		edge_poll(1);
+		sweet_pcm_poll(&pcm, edge_ms());
+		for (unsigned i = 0; i < SWEET_PCM_SLOTS; i++) {
+			size_t n = sweet_pcm_next(&pcm, b, sizeof(b), edge_ms());
+			if (!n)
+				break;
+			if (edge_apr_send(b, n)) {
+				sweet_pcm_abort(&pcm, 0xfffffffdu);
+				break;
+			}
+		}
+		if (pcm.step != last_step) {
+			kprintf("%5lu PCM: STEP %u SENT %u DONE %u HANDLE %x COPP %u STATUS %x%s\n", edge_ms(), pcm.step,
+				pcm.sent, pcm.completed, pcm.handle, pcm.copp, pcm.status, pcm.adm_default ? " (DEFAULT TOPO)" : "");
+			last_step = pcm.step;
+		}
+	}
+	pcm_active = 0;
+	kprintf("%5lu PCM: %s FAILED %u STATUS %x SENT %u COMPLETED %u MAPPED %u STREAM %u COPP %u\n", edge_ms(),
+		pcm.done ? "DONE" : "TIMEOUT", pcm.failed, pcm.status, pcm.sent, pcm.completed, pcm.mapped,
+		pcm.stream_open, pcm.copp_open);
+	uint32_t fsr = 0, fsynr = 0;
+	uint64_t far = 0;
+	fault_job.cb = mp.cb;
+	int fr = -9;
+	if (!run_on_core(SMMU_CORE, job_fault, 0, 300, &fr) && !fr) {
+		fsr = fault_job.fsr;
+		far = fault_job.far;
+		fsynr = fault_job.fsynr;
+		kprintf("%5lu SMMU CB%d: FSR %x FAR %lx FSYNR0 %x\n", edge_ms(), mp.cb, fsr, far, fsynr);
+	}
+	hph_status();
+	hph_power_down();
+	afe_cmd(b, sweet_apr_afe_port(b, sizeof(b), 0, ++token3, 0, AFE_PORT_ID_RX_CODEC_DMA_RX_0), "CDC DMA RX0 STOP");
+	if (!pcm.done || pcm.failed)
+		return 3;
+	if (pcm.completed != 300)
+		return 4;
+	if (fsr & ~0x400u)			/* bit 10 is the FSR format field, not a fault (ios-sweet) */
+		return 5;
+	return 6;
+off:
+	hph_power_down();
+	afe_cmd(b, sweet_apr_afe_port(b, sizeof(b), 0, ++token3, 0, AFE_PORT_ID_RX_CODEC_DMA_RX_0), "CDC DMA RX0 STOP");
+	return 2;
+}
+
 void main(uint64_t dtb)
 {
 	fb_clear(C_BLACK);
-	head("SWEETONE3K AUDIODIAG (M5B) STAGES 1+2+3A\n");
+	head("SWEETONE3K AUDIODIAG (M5B) STAGES 1+2+3A+3B\n");
 	kprintf("BUILD %s\n", BUILD_ID);
 
 	/* USB log first: the PC (tools/usblog.py) receives everything printed from here on. */
@@ -459,13 +676,30 @@ void main(uint64_t dtb)
 			break;	/* answered, then watched for 2 s more */
 	}
 
-	int s3 = -1;
+	int s3 = -1, s3b = -1;
 	if (apr_state == 1 && !fatal) {
 		head("STAGE 3A: DIGITAL CODEC, SOUNDWIRE, WCD9375 ID\n");
 		s3 = stage3a();
 		kprintf("%5lu STAGE 3A: %d OF 7 STEPS\n", edge_ms(), s3);
 		t0 = ticks();
-		while (ms_since(t0) < 10000) {	/* watch the ADSP for 10 s after the codec work */
+		while (ms_since(t0) < 10000) {	/* ADSP watch; also lets its services settle (ios-sweet waits 15 s) */
+			edge_poll(5);
+			if (adsp_state(&v) == 0 && v != last) {
+				kprintf("%5lu SLAVE-KERNEL %x%s\n", edge_ms(), v, v & 1 ? " ERR-FATAL" : "");
+				last = v;
+				if ((v & 1) && !fatal) {
+					fatal = 1;
+					crash_reason();
+				}
+			}
+		}
+		if (s3 == 7 && !fatal) {
+			head("STAGE 3B: HEADPHONE TONE (1 KHZ, QUIET, 3 S)\n");
+			s3b = stage3b();
+			kprintf("%5lu STAGE 3B: %d OF 6 STEPS\n", edge_ms(), s3b);
+		}
+		t0 = ticks();
+		while (ms_since(t0) < 5000) {	/* watch the ADSP for 5 s after the codec work */
 			edge_poll(5);
 			if (adsp_state(&v) == 0 && v != last) {
 				kprintf("%5lu SLAVE-KERNEL %x%s\n", edge_ms(), v, v & 1 ? " ERR-FATAL" : "");
@@ -483,8 +717,10 @@ void main(uint64_t dtb)
 		qrtr_stats.servers, qrtr_stats.pd_lookups, qrtr_stats.tftp_requests);
 	int ok = apr_state == 1 && !fatal && !qrtr_stats.pd_failures;
 	fb_color(ok ? C_GREEN : C_RED);
-	if (ok && s3 == 7)
-		kprintf("RESULT: ADSP RUNNING, WCD9375 FOUND ON BOTH SOUNDWIRE BUSES, NO FAULT\n");
+	if (ok && s3 == 7 && s3b == 6)
+		kprintf("RESULT: TONE PLAYED THROUGH THE HEADPHONE PATH: 300/300 BUFFERS, NO DSP OR SMMU FAULT\n");
+	else if (ok && s3 == 7)
+		kprintf("RESULT: WCD9375 FOUND; STAGE 3B STOPPED AFTER STEP %d, NO DSP FAULT\n", s3b);
 	else if (ok)
 		kprintf("RESULT: ADSP RUNNING, NO FAULT; STAGE 3A STOPPED AFTER STEP %d\n", s3);
 	else if (apr_state == 1)
@@ -500,10 +736,103 @@ void main(uint64_t dtb)
 	halt_for_fastboot();
 }
 
-/* No secondary cores in this stage. */
+/*
+ * Probe cores: a first read of a register block that might not answer (the apps SMMU stalled cpu0 on
+ * 2026-12-02) runs on a spare A55 started for it with PSCI CPU_ON, never powered off again (bootdiag: cpu6 must
+ * not be turned off before cpu7 starts; cores 1-5 are used here). cpu0 waits with a timeout, so a stall costs
+ * one core, and the USB log and the hands-free reboot keep working (if the bus itself is not blocked).
+ */
+#define PROBE_MAX 8
+static volatile struct probe_job {
+	uint32_t n, done, started;
+	uint64_t addr[PROBE_MAX];
+	uint32_t val[PROBE_MAX];
+} probe[8];
+static volatile struct core_job {
+	uint32_t seq, done_seq, entered;
+	uint64_t t_entered;
+	int (*fn)(void *);
+	void *arg;
+	int ret;
+} jobs[8];
+extern char secondary_entry[];
+
 void secondary_main(uint64_t idx)
 {
-	(void)idx;
-	for (;;)
-		__asm__ volatile("wfe");
+	volatile struct probe_job *j = &probe[idx & 7];
+	j->started = 1;
+	dsb();
+	for (uint32_t i = 0; i < j->n && i < PROBE_MAX; i++) {
+		j->val[i] = rd32(j->addr[i]);
+		dsb();
+		j->done = i + 1;
+		dsb();
+	}
+	/* then serve jobs from cpu0 (run_on_core) for the rest of the boot; no kprintf on this core */
+	volatile struct core_job *c = &jobs[idx & 7];
+	for (;;) {
+		while (c->seq == c->done_seq)
+			__asm__ volatile("wfe");
+		dsb();
+		c->entered = c->seq;
+		c->t_entered = ticks();
+		dsb();
+		c->ret = c->fn(c->arg);
+		dsb();
+		c->done_seq = c->seq;
+		dsb();
+		__asm__ volatile("sev");
+	}
+}
+
+/* Runs fn(arg) on a core already started by probe_reads(); 0 = finished in time (result in *ret). */
+static int run_on_core(unsigned core, int (*fn)(void *), void *arg, unsigned timeout_ms, int *ret)
+{
+	volatile struct core_job *c = &jobs[core & 7];
+	if (!probe[core & 7].started) {
+		kprintf("%5lu JOB CPU%u: CORE NOT STARTED\n", edge_ms(), core);
+		return -1;
+	}
+	if (c->seq != c->done_seq) {
+		kprintf("%5lu JOB CPU%u: STILL BUSY WITH THE LAST JOB\n", edge_ms(), core);
+		return -1;
+	}
+	c->fn = fn;
+	c->arg = arg;
+	dsb();
+	c->seq = c->seq + 1;
+	dsb();
+	__asm__ volatile("sev");
+	uint64_t t = ticks();
+	while (c->done_seq != c->seq && ms_since(t) < timeout_ms)
+		usbnet_poll();
+	if (c->done_seq != c->seq) {
+		kprintf("%5lu JOB CPU%u: NO ANSWER IN %u MS - STALLED (JOB %s, %lu MS AFTER THE REQUEST)\n", edge_ms(), core,
+			timeout_ms, c->entered == c->seq ? "ENTERED" : "NEVER ENTERED",
+			c->entered == c->seq ? (unsigned long)((c->t_entered - t) / (tick_hz() / 1000)) : 0ul);
+		return -1;
+	}
+	*ret = c->ret;
+	return 0;
+}
+
+/* Returns the number of reads that completed (n = all); -1 if the core did not start. */
+static int probe_reads(unsigned core, const uint64_t *addr, unsigned n, uint32_t *val, unsigned timeout_ms)
+{
+	volatile struct probe_job *j = &probe[core & 7];
+	j->n = n > PROBE_MAX ? PROBE_MAX : n;
+	j->done = 0;
+	j->started = 0;
+	for (unsigned i = 0; i < j->n; i++)
+		j->addr[i] = addr[i];
+	dsb();
+	int64_t r = smc4(PSCI_CPU_ON, (uint64_t)core << 8, (uint64_t)(uintptr_t)secondary_entry, core);
+	uint64_t t = ticks();
+	while (!(j->started && j->done == j->n) && ms_since(t) < timeout_ms)
+		usbnet_poll();
+	for (unsigned i = 0; i < j->done; i++)
+		val[i] = j->val[i];
+	kprintf("%5lu PROBE CPU%u (CPU_ON %ld, STARTED %u): %u OF %u READS%s\n", edge_ms(), core, r, j->started,
+		j->done, j->n, j->done == j->n ? "" : " - STALLED");
+	return j->started ? (int)j->done : -1;
 }

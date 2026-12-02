@@ -65,6 +65,8 @@
 #define AFE_PORT_INDEX_PRIMARY_MI2S_RX    40u
 #define AFE_PORT_ID_RX_CODEC_DMA_RX_0     0xB030u
 #define AFE_PORT_ID_TX_CODEC_DMA_TX_3     0xB037u
+#define AFE_PORT_INDEX_RX_CODEC_DMA_RX_0  168u   /* q6afe-v2.h IDX_AFE_PORT_ID_RX_CODEC_DMA_RX_0 */
+#define AFE_PARAM_ID_CODEC_DMA_CONFIG     0x000102B8u
 #define AFE_PORT_I2S_SD0                  1u
 #define AFE_PORT_I2S_SD1                  2u
 #define AFE_PORT_I2S_MONO                 0u
@@ -120,6 +122,13 @@ size_t sweet_apr_afe_i2s_config(uint8_t *out, size_t cap, uint16_t src_port, uin
                                 uint32_t sample_rate, uint16_t bit_width, uint16_t sd_lines, uint16_t stereo);
 size_t sweet_apr_afe_clock(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint32_t clk_id,
                            uint32_t freq_hz, int enable);
+/* AFE_PARAM_ID_CODEC_DMA_CONFIG (struct afe_param_id_cdc_dma_cfg_t: u32 minor 1, u32 rate, u16 bit_width,
+ * u16 data_format 0 = linear PCM unpacked, u16 num_channels, u16 active_channels_mask) on AFE_PORT_CMD_SET_PARAM_V2,
+ * and the v3 form (AFE_PORT_CMD_SET_PARAM_V3, param_hdr_v3). */
+size_t sweet_apr_afe_cdc_dma_config(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint16_t port_id,
+                                    uint32_t sample_rate, uint16_t bit_width, uint16_t channels, uint16_t ch_mask);
+size_t sweet_apr_afe_cdc_dma_config_v3(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint16_t port_id,
+                                       uint32_t sample_rate, uint16_t bit_width, uint16_t channels, uint16_t ch_mask);
 /* AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST: u32 hw_block_id, char client_name[8] (NUL-terminated, truncated). */
 size_t sweet_apr_afe_hw_vote(uint8_t *out, size_t cap, uint16_t src_port, uint32_t token, uint32_t block,
                              const char *client);

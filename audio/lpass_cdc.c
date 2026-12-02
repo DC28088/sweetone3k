@@ -152,3 +152,51 @@ void swrm_write(uintptr_t base, unsigned dev, unsigned reg, uint8_t val)
 	swrm_wr(base, SWRM_CMD_FIFO_WR_CMD, PACK(val, dev, id, reg));
 	udelay(dev == 0xf ? 10000 : 250);	/* MSM variant: 10 ms for a broadcast */
 }
+
+void swrm_write_id(uintptr_t base, unsigned dev, unsigned id, unsigned reg, uint8_t val)
+{
+	swrm_wr(base, SWRM_CMD_FIFO_WR_CMD, PACK(val, dev, id, reg));
+	udelay(100);				/* the write FIFO is 16 deep; Linux bulk-writes without delay */
+}
+
+/* ---- data port programming (swrm_apply_port_config / swrm_copy_data_port_config, rx_frame_params[0]) ---- */
+
+#define SWRM_MCP_STATUS			0x104c
+#define SWRM_DP_PORT_CTRL(n, b)		(0x1124 + 0x100 * ((n) - 1) + 0x40 * (b))
+#define SWRM_DP_PORT_CTRL_2(n, b)	(0x1128 + 0x100 * ((n) - 1) + 0x40 * (b))
+#define SWRM_DP_BLOCK_CTRL_1(n)		(0x112c + 0x100 * ((n) - 1))
+#define SWRM_DP_PORT_HCTRL(n, b)	(0x1134 + 0x100 * ((n) - 1) + 0x40 * (b))
+#define SWRS_DP(n, b)			(0x100 * (n) + 0x10 * (b))	/* slave port n (0-based as the driver) */
+
+static void hph_port_config(uintptr_t base, unsigned dev, unsigned bank)
+{
+	const unsigned sp = 0, si = 3, off1 = 0, off2 = 0, wd = 1, lane = 1, ch = 0x3;
+	/* slave (WCD937x RX) side, command id 0 as the driver */
+	swrm_write_id(base, dev, 0, 0x120 + SWRS_DP(sp, bank), ch);	/* channel enable */
+	swrm_write_id(base, dev, 0, 0x122 + SWRS_DP(sp, bank), si);	/* sample control 1 */
+	swrm_write_id(base, dev, 0, 0x124 + SWRS_DP(sp, bank), off1);	/* offset control 1 */
+	swrm_write_id(base, dev, 0, 0x125 + SWRS_DP(sp, bank), off2);	/* offset control 2 */
+	swrm_write_id(base, dev, 0, 0x103 + 0x100 * sp, wd);		/* block control 1 (word length) */
+	swrm_write_id(base, dev, 0, 0x128 + SWRS_DP(sp, bank), lane);	/* lane control */
+	/* master port 1 */
+	swrm_wr(base, SWRM_DP_PORT_CTRL(1, bank), ch << 24 | off2 << 16 | off1 << 8 | si);
+	swrm_wr(base, SWRM_DP_PORT_CTRL_2(1, bank), lane);
+	swrm_wr(base, SWRM_DP_BLOCK_CTRL_1(1), wd);
+	swrm_wr(base, SWRM_DP_PORT_HCTRL(1, bank), 0xf << 4 | 0);	/* hstart/hstop unset: 0xf0 */
+}
+
+int swrm_rx_hph_port_enable(uintptr_t base, unsigned dev)
+{
+	unsigned bank = (swrm_rd(base, SWRM_MCP_STATUS) & 1) ? 0 : 1;	/* the inactive bank */
+	swrm_wr(base, SWRM_CPU_INTERRUPT_EN, SWRM_INTR_MASK_VAL);
+	swrm_write(base, 0xf, 0xe0 + 0x10 * bank, 1);	/* SCP_HOST_CLK_DIV2_CTL_BANK(bank) (driver: id from wcmd_id) */
+	hph_port_config(base, dev, bank);
+	/* 50 rows x 16 columns: ssp_period = 9.6 MHz * 2 / (50 * 16 * 4 kHz) = 6 */
+	uint32_t v = swrm_rd(base, SWRM_MCP_FRAME_CTRL_BANK(bank));
+	v &= ~(0xf8u | 0x7u | 0xff0000u);
+	v |= (1u << 3) | 7u | ((6u - 1) << 16);
+	swrm_wr(base, SWRM_MCP_FRAME_CTRL_BANK(bank), v);
+	swrm_write(base, 0xf, 0x60 + 0x10 * bank, (1 << 3) | 7);	/* enable_bank_switch: broadcast frame shape */
+	hph_port_config(base, dev, bank ^ 1);				/* mirror into the now inactive bank */
+	return (int)bank;
+}

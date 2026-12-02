@@ -115,7 +115,8 @@ $(ET)/boot.img: $(ET)/Image $(ET)/payload.bin
 AD          := $(BUILD)/audiodiag
 ADSP_FW     ?= local/adsp
 AD_SRC      := apps/audiodiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/qmp.c platform/pas.c \
-	platform/glink.c platform/adspedge.c platform/qrtr.c audio/sweet_apr.c audio/lpass_cdc.c
+	platform/glink.c platform/adspedge.c platform/qrtr.c audio/sweet_apr.c audio/lpass_cdc.c \
+	audio/hph.c audio/sweet_pcm.c platform/smmu.c
 AD_OBJ      := $(AD)/start.o $(patsubst %.c,$(AD)/%.o,$(AD_SRC))
 ADSP_FILES   = $(sort $(wildcard $(ADSP_FW)/adsp.mdt $(ADSP_FW)/adsp.b[0-9][0-9]))
 
@@ -156,3 +157,6 @@ test-host:
 		-o $(BUILD)/host/host_fb tests/host_fb.c platform/fb.c
 	$(BUILD)/host/host_fb $(BUILD)/host/fb.raw
 	$(PYTHON) -I tools/raw2png.py $(BUILD)/host/fb.raw $(BUILD)/host/fb.png
+	gcc -std=c99 -O1 -Wall -Wextra -Werror -Iaudio -o $(BUILD)/host/test_sweet_pcm \
+		tests/test_sweet_pcm.c audio/sweet_pcm.c audio/sweet_apr.c
+	$(BUILD)/host/test_sweet_pcm

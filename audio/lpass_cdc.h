@@ -45,6 +45,10 @@ void swrm_master_init(uintptr_t base);			/* swrm_master_init(): 9.6 MHz bus, 50 
 int swrm_find_slave(uintptr_t base, uint32_t id_lo, struct swrm_slave *s);	/* 0 = attached */
 int swrm_read(uintptr_t base, unsigned dev, unsigned reg, uint8_t *val);	/* command FIFO read */
 void swrm_write(uintptr_t base, unsigned dev, unsigned reg, uint8_t val);	/* command FIFO write */
+void swrm_write_id(uintptr_t base, unsigned dev, unsigned id, unsigned reg, uint8_t val);	/* explicit cmd id */
+/* swrm_slvdev_datapath_control(enable) for the RX master's HPH port only (master port 1 <-> slave DP1,
+ * HPH_L|HPH_R, rx_frame_params[0]); returns the bank switched to. */
+int swrm_rx_hph_port_enable(uintptr_t base, unsigned dev);
 void udelay(unsigned us);
 
 #define SWRM_COMP_HW_VERSION	0x000

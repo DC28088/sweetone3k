@@ -7,8 +7,22 @@
 #define isb() __asm__ volatile("isb" ::: "memory")
 #define dsb() __asm__ volatile("dsb sy" ::: "memory")
 
-static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *)a; }
-static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
+/*
+ * MMIO as single LDR/STR without writeback (as Linux's __raw_readl/__raw_writel). Some register blocks (the apps
+ * SMMU at least) are trapped by the hypervisor at stage 2; a load with base writeback (e.g. post-indexed
+ * `ldr w8, [x1], #32`, which GCC emitted for smmu_probe) has no valid instruction syndrome (ESR ISV = 0), so it
+ * cannot be emulated, and the core never returned (audiodiag stage 3b runs 1-4, 2026-12-02).
+ */
+static inline uint32_t rd32(uintptr_t a)
+{
+	uint32_t v;
+	__asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
+	return v;
+}
+static inline void wr32(uintptr_t a, uint32_t v)
+{
+	__asm__ volatile("str %w0, [%1]" : : "rZ"(v), "r"(a) : "memory");
+}
 
 static inline uint64_t ticks(void) { isb(); return rsr(cntvct_el0); }
 static inline uint64_t tick_hz(void) { return rsr(cntfrq_el0); }

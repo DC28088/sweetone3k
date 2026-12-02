@@ -248,6 +248,94 @@ RESULT: ADSP RUNNING, WCD9375 FOUND ON BOTH SOUNDWIRE BUSES, NO FAULT
   reflect the input level; the written fields (function, drive, pull, output) read back as written.
 - Nothing analog was enabled: no class-H buck, no HPH/EAR/AUX amplifier.
 
+## 2026-12-02: M5b `audiodiag` stage 3b, run 1: headphone path powers up; the apps-SMMU read hangs the CPU
+
+Image `ebb2de7d…` (`09bac4b-dirty`). Stage 3a as before (7/7), then, 10 s later:
+
+```text
+13688 RPMH ldoa15 @42300: 1800 MV MODE 7 ON (RC 0 0 0)
+13715 AFE CDC DMA RX0 CONFIG V1: STATUS 0
+13722 AFE CDC DMA RX0 START: STATUS 0
+HPH UP: SWR BANK 1
+WCD: RX_SUPPLIES c3 HPH fc L_EN a4 R_EN a4 L_TEST e1 R_TEST e1 DIG_CLK b ANA_CLK 3 INTR0 0
+RX MACRO: RX0 CTL 24 CFG0 48 VOL ec DSM 9, RX1 CTL 24 CFG0 48 VOL ec, INT0 MUX 5 INT1 MUX 6 CLSH 1
+13813 BCM SN15 @5007c: VOTE 1/1 RC 0
+13816 BCM CN0 @500a8: VOTE 1/1 RC 0
+```
+
+- The ADSP accepts the codec DMA port (AFE_PARAM_ID_CODEC_DMA_CONFIG v1: 48 kHz, 16 bit, 2 channels, mask 0x3) and
+  starts it (status 0).
+- The headphone path came up as written (class AB, compander off): WCD937x RX supplies 0xc3 (buck, flyback, RX bias,
+  AB), ANA_HPH 0xfc (both PAs, both enables, mode AB), test bits set; RX macro INT0/INT1 unmuted with the path clock
+  on (CTL 0x24 = clock + 48 kHz), digital volume 0xec (-20 dB), inputs RX0/RX1. The RX SoundWire bus switched to
+  bank 1 (50 x 16 frame) with the HPH port programmed. No sample data reached it yet, so nothing audible is claimed.
+- Then, right after the two BCM votes ios-sweet used (SN15 + CN0, both acknowledged), the first read of the apps
+  SMMU (0x15000000, sCR0) never completed: no further log line, no exception, no USB, the reboot command could not
+  run. The phone had to be reset by hand. ios-sweet saw the same stall from userland on XNU while its kernel read worked
+  (20 s after boot, 50 ms after the votes); the cause is not known.
+- Next run: the SMMU reads move to a spare core (PSCI CPU_ON, cpu1, then cpu2 with SN0/SH0/SN1 votes added), cpu0
+  waits with a timeout, and the headphone path is powered down again whatever happens.
+
+## 2026-12-02: M5b `audiodiag` stage 3b, run 2: cpu1 reads the apps SMMU; cpu0's read hangs again
+
+Image `9de957dd…` (`09bac4b-dirty`). Stages 1, 2 and 3a as before (7/7), headphone path up as in run 1, then:
+
+```text
+13810 BCM SN15 @5007c: VOTE 1/1 RC 0
+13813 BCM CN0 @500a8: VOTE 1/1 RC 0
+13867 PROBE CPU1 (CPU_ON 0, STARTED 1): 4 OF 4 READS
+13872   15182000 = 0
+13874   15000000 = 250406
+13876   15000020 = 4c017e4f
+13879   15000024 = 6000003d
+```
+
+- OBSERVED: cpu1, started with PSCI CPU_ON for the probe, read all four registers. sCR0 0x250406; ID0 0x4c017e4f
+  (79 stream-match groups); ID1 0x6000003d (61 context banks, 4 KB pages, 128-page global space). These look like
+  real SMMUv2 values.
+- OBSERVED: the next step, `smmu_probe()` on **cpu0** (first read: sCR0 at 0x15000000 again, ~10 ms later),
+  never returned. No further log line, the phone stopped answering ping, and it could not be sent back to fastboot.
+  The phone has to be reset by hand again.
+- INFERENCE (two runs, one per core): cpu0 hangs on the apps SMMU and cpu1 does not. Why is not known. Not tested:
+  whether timing matters, or whether a core reading while the others are off (run 1) or in WFE (run 2) is what hangs.
+- Next run (image `b9e49213…`): the secondary cores stay in a job loop after the probe reads (WFE/SEV), and all apps-SMMU
+  work (`smmu_probe`, `smmu_map_adsp`, `smmu_fault`) runs on cpu1 with a timeout; cpu0 only logs and drives APR.
+
+## 2026-12-02: M5b `audiodiag` stage 3b, runs 3-5: the hang was a writeback load; tone played 300/300 buffers
+
+- Run 3 (`b9e49213…`): all apps-SMMU work moved to cpu1 (job loop with WFE/SEV, timeout on cpu0). cpu1's probe reads
+  answered again, then its `smmu_probe` job hung too: "JOB CPU1: NO ANSWER IN 300 MS". cpu0 powered the headphone
+  path down and sent the phone back to fastboot itself. So the hang was **not** a cpu0 problem.
+- Run 4 (`db6e7412…`): cpu1 read sCR0 **200 times over 398 ms** without trouble, then entered `smmu_probe` (marker
+  set 0 ms after the request) and hung inside it.
+- Cause (from the disassembly; INFERENCE, strong): GCC compiled `smmu_probe`'s first read as `ldr w8, [x1], #32`, a
+  post-indexed load with base **writeback**. The probe reads were plain loads. The apps SMMU's global registers are
+  trapped by the hypervisor at stage 2; for a load with writeback the abort syndrome has ISV = 0, so it cannot be
+  emulated, and the core never returns. This also explains runs 1 and 2. Fix: `rd32`/`wr32` (platform/sys.h) are now
+  inline-asm `ldr`/`str` without writeback, as Linux's `__raw_readl`/`__raw_writel`. (The Makefile does not track headers:
+  clean rebuild needed after changing sys.h.)
+- Run 5 (`f808f3e7…`), OBSERVED:
+
+```text
+14287 SMMU: SCR0 2d0406 ID0 4c017e4f ID1 6000003d: 79 SMRS 61 CBS PAGE-COUNT 128 (0)
+14297 SMMU: SID 1B21 a0000000(+100000000) -> 800a1000: RC 0 CB 4 SMR 6 (80001b21 / 4)
+14344 PCM: STEP 6 SENT 8 DONE 0 HANDLE b0dc8458 COPP 0 STATUS 0
+17315 PCM: STEP 7 SENT 300 DONE 300 HANDLE b0dc8458 COPP 0 STATUS 0
+17347 PCM: DONE FAILED 0 STATUS 0 SENT 300 COMPLETED 300 MAPPED 0 STREAM 0 COPP 0
+17353 SMMU CB4: FSR 400 FAR 1d65d23ebfff3 FSYNR0 460863
+17409 STAGE 3B: 6 OF 6 STEPS
+RESULT: TONE PLAYED THROUGH THE HEADPHONE PATH: 300/300 BUFFERS, NO DSP OR SMMU FAULT
+```
+
+  - The ADSP read the 1 kHz buffers through our SMMU mapping (context bank 4, SMR 6 for SID 0x1b21) and returned all
+    300 x 10 ms write buffers in 2.97 s (real time). FSR 0x400 = format field only, no fault (the FAR value is stale).
+  - ASM/ADM sequence (map, open, COPP on CDC_DMA_RX_0, route, format, run, writes, teardown) status 0 throughout.
+  - sCR0 differs between boots (0x250406 runs 2-3, 0x2d0406 runs 4-5): someone else (hypervisor/TZ) sets it. Not ours.
+  - **Audible output: CONFIRMED by the user** ("I heard the tone", run 6, 2026-12-02): the 1 kHz tone comes out of the
+    phone's 3.5 mm headphone jack. First sound from the SweetOne3K bare-metal runtime.
+  - The phone returned to fastboot by the USB command after every run 3-5 (no manual reset needed).
+- Run 6: same image, same result (300/300, FSR 0x400, 6 of 6 steps): repeatable.
+
 ## 2026-12-01: guitar plug (AB13X) on the development PC
 
 Setup: the user's guitar → passive guitar adapter → the AB13X USB-C plug → PC USB-C port. Recorded with
