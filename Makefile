@@ -31,7 +31,7 @@ CHECK_RELOCS = bad=$$($(READELF) -rW $@ | grep -E '^[0-9a-f]+ ' | grep -v R_AARC
 PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c platform/usbnet.c platform/spmi.c
 BOOTDIAG_SRC := apps/bootdiag/main.c $(PLATFORM_SRC)
 
-.PHONY: all bootdiag enginetest audiodiag passthru usbdiag usbvbus usbhost usbclk clean
+.PHONY: all bootdiag enginetest audiodiag passthru usbdiag usbvbus usbhost usbclk touchdiag clean
 all: bootdiag enginetest
 audiodiag: $(BUILD)/audiodiag/boot.img
 passthru: $(BUILD)/passthru/boot.img
@@ -39,6 +39,7 @@ usbdiag: $(BUILD)/usbdiag/boot.img
 usbvbus: $(BUILD)/usbvbus/boot.img
 usbhost: $(BUILD)/usbhost/boot.img
 usbclk: $(BUILD)/usbclk/boot.img
+touchdiag: $(BUILD)/touchdiag/boot.img
 bootdiag: $(BUILD)/bootdiag/boot.img
 enginetest: $(BUILD)/enginetest/boot.img
 
@@ -261,6 +262,32 @@ $(UV)/Image: $(UV)/image.elf
 	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
 
 $(UV)/boot.img: $(UV)/Image $(BUILD)/ramdisk-empty.gz
+	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
+	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
+	sha256sum $@ | tee $@.sha256
+
+# ---- touchdiag (UI): GT9896 touchscreen bring-up, draws under the fingers ----
+TD      := $(BUILD)/touchdiag
+TD_SRC  := apps/touchdiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/touch.c
+TD_OBJ  := $(TD)/start.o $(patsubst %.c,$(TD)/%.o,$(TD_SRC))
+
+$(TD)/start.o: boot/start.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TD)/image.elf: $(TD_OBJ) boot/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) $(TD_OBJ) -o $@
+	@$(CHECK_RELOCS)
+
+$(TD)/Image: $(TD)/image.elf
+	$(OBJCOPY) -O binary $< $@
+	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
+
+$(TD)/boot.img: $(TD)/Image $(BUILD)/ramdisk-empty.gz
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
 	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
 	sha256sum $@ | tee $@.sha256

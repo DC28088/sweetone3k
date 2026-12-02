@@ -783,3 +783,24 @@ CAPTURE: ... 120014 PACKETS (200 SKIPPED, 4 ZERO-LENGTH, 0 BAD) ...; 0 ERR-FATAL
 - Two minutes clean: padding only in seconds 0 and 2 (216 samples), 0 lost packets, loop at most 2 ms per pass.
 - Output peaks per second: max 24,909 (-2.4 dBFS), typically ~18,000 (-5 dBFS); 0.5 % of samples in the
   limiter. Software gain is now at the top: more level needs codec/analog gain or a hotter model input.
+
+## 2026-12-02: `touchdiag` run 1: GT9896 touchscreen works from bare metal, 10 fingers, 0 errors
+
+Image `87e49b68…` (`make touchdiag`; PC plugged in): `platform/touch.c`, a port of ios-sweet's sweet_touch.c (sweet
+path): GCC vote for QUP wrapper 1 + SE1 clocks, SE clock source XO, GENI SE7 (0x00a84000) in FIFO-mode I2C at
+100 kHz with Linux's 8-bit packing; IRQ GPIO 9 input, reset GPIO 8 held low; L11C 3.2 V over RPMh ("ldoc11");
+GPIO 90 (digital enable) high; reset pulse (2 ms low); 300 ms; product id at 0x4022; then polled event frames at
+0x4180 (IRQ low = pending), checksummed, acknowledged by writing 0. Squares drawn under the fingers for 60 s.
+OBSERVED:
+
+```text
+   806 TOUCH PREPARE: RC 0 STAGE 3; GCC VOTE 40bc0000 RCG 0 CFG 100000; SE FW 303 HW TX 20102964 RX 20104800
+   819 RPMH ldoc11 @41a00: 3200 MV MODE 7 ON (RC 0 0 0)
+  1139 TOUCH START: RC 0 STAGE 6; PRODUCT "9896" FW 03.02.00.0c
+ 18663 TOUCH: 9 FINGERS #0 (740,1541) #1 (825,1801) ... #8 (890,774)
+RESULT: TOUCH WORKS: 2074 FRAMES, 40 TOUCH-DOWNS, UP TO 10 FINGERS; 0 ERRORS (0 NACK, 0 TIMEOUT, 0 CHECKSUM), 0 ABORTS
+```
+
+- USER: "it drew where I touched", "touch is working fine". Coordinates match the 1080 x 2400 framebuffer as is.
+- Our own power-up works from a cold ABL handoff (ios-sweet's driver only worked while a previous OS had left the
+  chip running): the I2C engine came up with ABL's SE firmware (proto 3, 32-bit FIFOs), no GSI/DMA needed.
