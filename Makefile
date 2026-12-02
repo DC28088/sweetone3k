@@ -31,10 +31,11 @@ CHECK_RELOCS = bad=$$($(READELF) -rW $@ | grep -E '^[0-9a-f]+ ' | grep -v R_AARC
 PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c platform/usbnet.c platform/spmi.c
 BOOTDIAG_SRC := apps/bootdiag/main.c $(PLATFORM_SRC)
 
-.PHONY: all bootdiag enginetest audiodiag usbdiag clean
+.PHONY: all bootdiag enginetest audiodiag usbdiag usbvbus clean
 all: bootdiag enginetest
 audiodiag: $(BUILD)/audiodiag/boot.img
 usbdiag: $(BUILD)/usbdiag/boot.img
+usbvbus: $(BUILD)/usbvbus/boot.img
 bootdiag: $(BUILD)/bootdiag/boot.img
 enginetest: $(BUILD)/enginetest/boot.img
 
@@ -184,6 +185,33 @@ $(UD)/Image: $(UD)/image.elf
 	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
 
 $(UD)/boot.img: $(UD)/Image $(BUILD)/ramdisk-empty.gz
+	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
+	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
+	sha256sum $@ | tee $@.sha256
+
+# ---- usbvbus (M5a step 2): usbdiag + source role and VBUS for the AB13X; the only image allowed to write the
+# four SMB5 OTG/Type-C registers (SPMI_ALLOW_OTG) ----
+UV      := $(BUILD)/usbvbus
+UV_OBJ  := $(UV)/start.o $(patsubst %.c,$(UV)/%.o,$(UD_SRC))
+UVFLAGS := -DUSBDIAG_VBUS=1 -DSPMI_ALLOW_OTG=1
+
+$(UV)/start.o: boot/start.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(UV)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(UVFLAGS) -c $< -o $@
+
+$(UV)/image.elf: $(UV_OBJ) boot/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) $(UV_OBJ) -o $@
+	@$(CHECK_RELOCS)
+
+$(UV)/Image: $(UV)/image.elf
+	$(OBJCOPY) -O binary $< $@
+	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
+
+$(UV)/boot.img: $(UV)/Image $(BUILD)/ramdisk-empty.gz
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
 	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
 	sha256sum $@ | tee $@.sha256

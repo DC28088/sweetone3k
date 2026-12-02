@@ -60,8 +60,14 @@ void halt_for_fastboot(void)
 	}
 }
 
+/* An app can switch hardware off here (e.g. VBUS) before an exception halts the core. */
+__attribute__((weak)) void app_emergency(void)
+{
+}
+
 void exception(uint64_t type, uint64_t esr, uint64_t elr, uint64_t far, uint64_t spsr, uint64_t mpidr)
 {
+	app_emergency();
 	fb_color(C_RED);
 	kprintf("\n\nEXCEPTION TYPE %u ON MPIDR %lx\nESR %lx ELR %lx\nFAR %lx SPSR %lx\n", (unsigned)type, mpidr,
 		esr, elr, far, spsr);

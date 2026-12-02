@@ -89,6 +89,8 @@ static void decode(void)
 		misc & 1 ? (mode_src ? "SOURCE (DFP)" : "SINK (UFP)") : "-", cur[6], cur[7], cur[5] & 1);
 }
 
+static int quiet;	/* 1: record changes in the table only (no console output while VBUS is on) */
+
 /* read all, print a line when anything changed; returns 1 on change */
 static int sample(const char *why)
 {
@@ -111,6 +113,13 @@ static int sample(const char *why)
 		nhist++;
 	} else {
 		hist_dropped++;
+	}
+	if (quiet) {
+		for (unsigned i = 0; i < NST; i++)
+			prev[i] = cur[i];
+		dsts_prev = dsts;
+		have_prev = 1;
+		return 1;
 	}
 	kprintf("%6lu %s:", now_ms(), why);
 	for (unsigned i = 0; i < NST; i++)
@@ -149,6 +158,151 @@ static int watch(unsigned ms, int (*done)(void))
 }
 
 static int vbus_gone(void) { return !vbus(); }
+
+#ifdef USBDIAG_VBUS
+/*
+ * Step 2: source role + VBUS for the AB13X, no USB host yet. Writes ONLY 0x1152 (OTG current limit), 0x1153 (OTG
+ * enable source), 0x1544 (Type-C power role) and 0x1140 (OTG enable); platform/spmi.c allows exactly these when
+ * built with SPMI_ALLOW_OTG. VBUS is on only while a sink (Rd) is attached, at most VBUS_MAX_MS, and off at once
+ * on detach or on any OTG fault bit (DCDC_RT bits 0-2: otg-fail, otg-oc-disable-sw, otg-oc-hiccup). ABL's values
+ * are restored before the PC is asked back.
+ */
+#define R_OTG_CMD	0x1140
+#define R_OTG_ILIM	0x1152
+#define R_OTG_CFG	0x1153
+#define R_MODE		0x1544
+#define VBUS_MAX_MS	20000
+static uint8_t abl_ilim, abl_otgcfg, abl_mode;
+static volatile int otg_touched;
+
+void app_emergency(void)
+{
+	if (otg_touched) {
+		spmi_write(0, R_OTG_CMD, 0);
+		spmi_write(0, R_MODE, abl_mode);
+	}
+}
+
+static int wr(unsigned addr, uint8_t v, const char *what)
+{
+	int r = spmi_write(0, addr, v);
+	uint8_t back = 0xee;
+	int rr = spmi_read(0, addr, &back);
+	kprintf("%6lu WRITE %s %x <- %x: RC %d, READ BACK %x (RC %d)%s\n", now_ms(), what, addr, v, r, back, rr,
+		r || rr || back != v ? " - MISMATCH" : "");
+	return r || rr || back != v ? -1 : 0;
+}
+
+static int restore(void)
+{
+	int e = 0;
+	e |= wr(R_OTG_CMD, 0, "OTG_CMD (OFF)");
+	e |= wr(R_MODE, abl_mode, "MODE_CFG (ABL)");
+	e |= wr(R_OTG_CFG, abl_otgcfg, "OTG_CFG (ABL)");
+	e |= wr(R_OTG_ILIM, abl_ilim, "OTG_ILIM (ABL)");
+	return e;
+}
+
+static struct {
+	int configured, sink_seen, on, restored, aborted;
+	uint32_t t_cfg, t_sink, t_on, t_off;
+	const char *why_off;
+	uint8_t src_at_on, misc_at_on, dcdc_at_off;
+	uint32_t polls, max_poll_us;
+} vb;
+
+static void vbus_step(uint8_t ilim, uint8_t otgcfg, uint8_t mode)
+{
+	abl_ilim = ilim, abl_otgcfg = otgcfg, abl_mode = mode;
+	uint8_t usbin = 0, misc = 0;
+	rd(0x1310, &usbin);
+	rd(0x150b, &misc);
+	if ((usbin & 0x10) || (misc & 1)) {
+		say(C_RED, "PORT NOT OPEN (VBUS OR CC STILL PRESENT): VBUS STEP NOT STARTED");
+		vb.aborted = 1;
+		return;
+	}
+	otg_touched = 1;
+	int e = 0;
+	e |= wr(R_OTG_CMD, 0, "OTG_CMD (OFF)");
+	e |= wr(R_OTG_ILIM, 0x00, "OTG_ILIM (500 MA)");
+	e |= wr(R_OTG_CFG, otgcfg & ~2u, "OTG_CFG (SOFTWARE ENABLE)");
+	e |= wr(R_MODE, (uint8_t)((mode & ~7u) | 4u), "MODE_CFG (SOURCE ONLY)");
+	vb.t_cfg = (uint32_t)now_ms();
+	if (e) {
+		say(C_RED, "A WRITE FAILED: RESTORING, VBUS STEP NOT STARTED");
+		vb.aborted = 1;
+		vb.restored = !restore();
+		return;
+	}
+	vb.configured = 1;
+	phase = 'S';
+	say(C_YELLOW, "PHASE S: PLUG THE AB13X IN NOW AND LEAVE IT IN UNTIL THIS SCREEN SAYS TO UNPLUG IT (VBUS ON FOR 20 S ONCE DETECTED; WAITING UP TO 120 S)");
+	quiet = 1;
+	uint64_t t0 = ticks(), tp = 0, t_on = 0;
+	for (;;) {
+		uint64_t tl = ticks();
+		uint8_t src = 0, dcdc = 0;
+		rd(0x150b, &misc);
+		rd(0x1508, &src);
+		rd(0x1110, &dcdc);
+		if (!vb.on)
+			rd(0x1310, &usbin);
+		int sink = (misc & 1) && (misc & 0x40) && (src & 0x0c);	/* attached, we are source, Rd seen */
+		if (vb.on) {
+			const char *why = !sink ? "SINK DETACHED" : (dcdc & 7) ? "OTG FAULT BIT" :
+				ms_since(t_on) >= VBUS_MAX_MS ? "TIME LIMIT" : 0;
+			if (why) {
+				spmi_write(0, R_OTG_CMD, 0);
+				vb.on = 0;
+				vb.t_off = (uint32_t)now_ms();
+				vb.why_off = why;
+				vb.dcdc_at_off = dcdc;
+				phase = 'f';
+				sample("OFF");
+				break;
+			}
+		} else {
+			if (usbin & 0x10) {		/* VBUS from outside (PC plugged in?) with ours off: stop */
+				vb.why_off = "VBUS FROM OUTSIDE BEFORE ANY SINK";
+				break;
+			}
+			if (sink) {
+				vb.sink_seen = 1;
+				vb.t_sink = (uint32_t)now_ms();
+				vb.src_at_on = src, vb.misc_at_on = misc;
+				spmi_write(0, R_OTG_CMD, 1);
+				vb.on = 1;
+				t_on = ticks();
+				vb.t_on = (uint32_t)now_ms();
+				phase = 'V';
+			} else if (ms_since(t0) >= 120000) {
+				vb.why_off = "NO SINK IN 120 S";
+				break;
+			}
+		}
+		if (ms_since(tp) >= 10) {
+			sample("S");
+			tp = ticks();
+		}
+		vb.polls++;
+		uint32_t us = (uint32_t)((ticks() - tl) * 1000000 / tick_hz());
+		if (us > vb.max_poll_us)
+			vb.max_poll_us = us;
+	}
+	quiet = 0;
+	vb.restored = !restore();
+	otg_touched = 0;
+	kprintf("VBUS STEP: SINK %s AT %u MS (SRC_STS %x MISC %x), VBUS ON %u -> OFF %u MS (%u MS), OFF BECAUSE: %s; "
+		"DCDC_RT AT OFF %x; %u POLLS, SLOWEST %u US; REGISTERS RESTORED: %s\n",
+		vb.sink_seen ? "SEEN" : "NOT SEEN", vb.t_sink, vb.src_at_on, vb.misc_at_on, vb.t_on, vb.t_off,
+		vb.t_off > vb.t_on ? vb.t_off - vb.t_on : 0, vb.why_off ? vb.why_off : "?", vb.dcdc_at_off, vb.polls,
+		vb.max_poll_us, vb.restored ? "YES" : "NO - CHECK");
+	phase = 'c';
+	say(C_YELLOW, "VBUS IS OFF, ROLE BACK TO SINK ONLY. UNPLUG THE AB13X NOW (WATCHING 15 S)");
+	watch(15000, 0);
+}
+#endif
 static int pc_back(void) { return vbus() && usbnet_ready(); }
 
 void main(uint64_t dtb)
@@ -157,7 +311,11 @@ void main(uint64_t dtb)
 	t_boot = ticks();
 	fb_clear(C_BLACK);
 	fb_color(C_GREEN);
+#ifdef USBDIAG_VBUS
+	fb_puts("SWEETONE3K USBDIAG (M5A) STEP 2: SOURCE ROLE + VBUS FOR THE AB13X (NO USB HOST)\n");
+#else
 	fb_puts("SWEETONE3K USBDIAG (M5A) DRY RUN: TYPE-C STATUS, READ-ONLY\n");
+#endif
 	fb_color(C_WHITE);
 	kprintf("BUILD %s\n", BUILD_ID);
 
@@ -210,6 +368,10 @@ void main(uint64_t dtb)
 		phase = 'O';
 		say(C_GREEN, "VBUS GONE: PC UNPLUGGED. WATCHING THE OPEN PORT FOR 10 S");
 		watch(10000, 0);
+#ifdef USBDIAG_VBUS
+		(void)ab13x_ok;
+		vbus_step(cfg[0], cfg[1], cfg[4]);
+#else
 		if (ab13x_ok) {
 			phase = 'C';
 			say(C_YELLOW, "PHASE C: PLUG THE AB13X (GUITAR PLUG) INTO THE PHONE NOW. WATCHING 20 S");
@@ -220,6 +382,7 @@ void main(uint64_t dtb)
 		} else {
 			say(C_GREY, "PHASE C SKIPPED (SEE AB13X STEP ABOVE). DO NOT PLUG THE AB13X IN");
 		}
+#endif
 	}
 	phase = 'D';
 	say(C_YELLOW, "PHASE D: PLUG THE PC CABLE BACK IN (WAITING UP TO 180 S)");
@@ -229,7 +392,7 @@ void main(uint64_t dtb)
 
 	usbnet_flush(3000);
 	kprintf("HISTORY (%u CHANGES, %u NOT KEPT); PHASES A BASELINE, B WAIT UNPLUG, O OPEN, C AB13X IN, c AB13X OUT, "
-		"D WAIT PC\n       MS P", nhist, hist_dropped);
+		"S SOURCE ROLE WAITING FOR A SINK, V VBUS ON, f VBUS JUST OFF, D WAIT PC\n       MS P", nhist, hist_dropped);
 	for (unsigned i = 0; i < NST; i++)
 		kprintf(" %s", st_regs[i].name);
 	kprintf(" DSTS\n");
@@ -245,10 +408,22 @@ void main(uint64_t dtb)
 	const struct usbnet_stats *s = usbnet_stats();
 	kprintf("USB LOG: RESETS %u CONNECTS %u RX %u TX %u ERRORS %u; SPMI READ ERRORS %d\n", s->resets, s->connects,
 		s->rx_frames, s->tx_frames, s->errors, read_errors);
+#ifdef USBDIAG_VBUS
+	int ok = gone && back && !read_errors && vb.configured && vb.sink_seen && vb.restored && vb.why_off &&
+		vb.why_off[0] == 'T';
+	fb_color(ok ? C_GREEN : C_RED);
+	if (!vb.configured && !vb.aborted)
+		kprintf("RESULT: VBUS STEP NOT RUN (THE PC WAS NOT UNPLUGGED); NOTHING WRITTEN\n");
+	else
+		kprintf("RESULT: VBUS STEP %s: SINK %s, VBUS ON %u MS, OFF BECAUSE %s, ABL VALUES RESTORED %s\n",
+			ok ? "OK" : "NOT OK", vb.sink_seen ? "DETECTED" : "NOT DETECTED",
+			vb.t_off > vb.t_on ? vb.t_off - vb.t_on : 0, vb.why_off ? vb.why_off : "-", vb.restored ? "YES" : "NO");
+#else
 	fb_color(gone && back && !read_errors ? C_GREEN : C_RED);
 	kprintf("RESULT: DRY RUN %s: UNPLUG %s, REPLUG %s, AB13X STEP %s, NOTHING WRITTEN\n",
 		gone && back ? "COMPLETE" : "INCOMPLETE", gone ? "SEEN" : "NOT SEEN", back ? "SEEN" : "NOT SEEN",
 		ab13x_ok ? "RUN" : "SKIPPED");
+#endif
 	usbnet_flush(3000);
 	halt_for_fastboot();
 }

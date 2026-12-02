@@ -4,7 +4,8 @@
  *   core 0x0c440000 (+0 version, +4 APID count, +0x900 + 4*apid = PPID map), cfg 0x0c40a000 (+0x700 + 4*apid owner EE),
  *   observer 0x0e600000 + 0x80*apid (reads), channels 0x0c600000 + 0x10000*apid (writes):
  *   CMD +0x00 (opcode << 27 | addr[7:0] << 4 | len-1), STATUS +0x08, WDATA0 +0x10, RDATA0 +0x18.
- * Reads are allowed for any register; WRITES ONLY to the whitelist below (one register today).
+ * Reads are allowed for any register; WRITES ONLY to the whitelist below (one register, plus the four SMB5 OTG/Type-C
+ * registers in images built with SPMI_ALLOW_OTG).
  */
 #include "spmi.h"
 #include "sys.h"
@@ -74,7 +75,16 @@ int spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 
 static int write_allowed(unsigned sid, unsigned addr)
 {
-	return sid == 0 && addr == SPMI_PON_SOFT_RB_SPARE;	/* PM6150 PON reboot reason (Linux qcom-pon.c) */
+	if (sid != 0)
+		return 0;
+	if (addr == SPMI_PON_SOFT_RB_SPARE)		/* PM6150 PON reboot reason (Linux qcom-pon.c) */
+		return 1;
+#ifdef SPMI_ALLOW_OTG
+	/* usbvbus only: SMB5 OTG current limit, OTG enable source, OTG enable, Type-C power role (smb5-reg.h) */
+	if (addr == 0x1152 || addr == 0x1153 || addr == 0x1140 || addr == 0x1544)
+		return 1;
+#endif
+	return 0;
 }
 
 int spmi_write(unsigned sid, unsigned addr, uint8_t val)

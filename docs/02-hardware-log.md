@@ -376,6 +376,35 @@ SNK_STS 0x08 (Rp default = standard USB current), SRC_STS 0, OTG_CMD 0, PATH 0x9
     as asked; the log cannot show it.)
   - Replug (62.2 s): SM_STS 0x02, then VBUS (0x10) 30 ms later, CC attached on **CC1** this time (cable flipped;
     MISC_STS 0x29), SNK_STS 0x08 (Rp default), APSD done 0.9 s later; USB log back at 63.15 s.
+- `usbvbus` run 1 (`4aa209ff…`, step 2: source role + VBUS, 16:12): the PC cable was not unplugged within the
+  300 s window, so the VBUS step never started and **nothing was written** (no WRITE lines; the step also refuses
+  to start while VBUS or CC is present). The result line wrongly said "restored NO" in that case; fixed.
+- `usbvbus` run 2 (`6ef67187…`, 2026-12-02 16:26): **source role + VBUS for the AB13X works.** OBSERVED:
+
+```text
+ 17985 WRITE OTG_ILIM (500 MA) 1152 <- 0: RC 0, READ BACK 0 (RC 0)
+ 17992 WRITE OTG_CFG (SOFTWARE ENABLE) 1153 <- 20: RC 0, READ BACK 20 (RC 0)
+ 17999 WRITE MODE_CFG (SOURCE ONLY) 1544 <- 4: RC 0, READ BACK 4 (RC 0)
+VBUS STEP: SINK SEEN AT 18141 MS (SRC_STS 8 MISC cb), VBUS ON 18142 -> OFF 38146 MS (20004 MS), OFF BECAUSE: TIME LIMIT;
+  DCDC_RT AT OFF 0; 4760 POLLS, SLOWEST 12817 US; REGISTERS RESTORED: YES
+RESULT: VBUS STEP OK: SINK DETECTED, VBUS ON 20004 MS, OFF BECAUSE TIME LIMIT, ABL VALUES RESTORED YES
+```
+
+  - All four PMIC writes were accepted (the APIDs are owned by the apps EE) and read back as written; the restore
+    to ABL's values also read back.
+  - The AB13X was detected as a sink (SRC_STS 0x08 = Rd/open; MISC_STS bit 6 = we are source, CC1) ~130 ms after
+    the role switch. OTG on 1 ms later. Then POWER_PATH 0x02 -> 0x82, OTG_CMD 1, SRC_STS 0x08 -> 0x28 (bit 5,
+    SRC_HIGH_BATT). The sink stayed attached for the full 20 s; DCDC_RT stayed 0 (no otg-fail / overcurrent bit).
+  - NOT observed: the VBUS voltage itself (USBIN_RT does not show the plugin bit for our own OTG output) or the AB13X
+    working. That needs the USB host step (enumeration) or a measurement.
+  - Loop timing: 4760 polls in 20 s = **~4.2 ms per poll on average, slowest 12.8 ms** (each SPMI read is slow and the
+    quiet change-sampler reads 14 registers every 10 ms). So the detach reaction is up to ~13 ms, not ~1 ms as
+    planned. Fine for 500 mA; the host step should poll fewer registers.
+  - UNKNOWN: MISC_STS bit 7 (TYPEC_WATER_DETECTION_STATUS in smb5-reg.h) came on when the role switched to source
+    (0xc0) and stayed set after the restore and the PC replug (0x82, 0xa2, 0xa9). It was never set in the dry runs.
+    The PC enumerated normally afterwards. Possibly latched; watch it in the next runs.
+  - After the restore to sink-only the AB13X no longer shows as attached (both ends Rd), so its physical unplug is not
+    in the log. PC replug: normal enumeration, APSD done, USB log back at 60.0 s.
 - PM6150 uses the PM8150B parameter table in qpnp-smb5.c: OTG current limit = 500 mA + 500 mA x code, so ABL's
   0x02 = **1.5 A**.
 - Consequence for host mode (INFERENCE): the port must be switched from sink-only to source (or DRP), OTG enable
