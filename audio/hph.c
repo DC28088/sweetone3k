@@ -105,9 +105,11 @@ int hph_codec_init(const struct hph_cfg *c)
 	wcd_upd(WCD_RX_OCP_CTL, 0x0f, 0x02);
 	wcd_upd(WCD_HPH_SURGE_HPHLR_SURGE_EN, 0xff, 0xd9);
 	/* (the MICBx_TEST_CTL writes of wcd937x_init_reg are microphone-only and skipped) */
-	/* "HPHL/HPHR Volume" = 20 (vendor default; inverted 0..24 control -> field 24 - 20 = 4; reset value is 0) */
-	wcd_upd(WCD_HPH_L_EN, 0x1f, 24 - 20);
-	wcd_upd(WCD_HPH_R_EN, 0x1f, 24 - 20);
+	/* "HPHL/HPHR Volume" (inverted 0..24 control -> field 24 - v; reset value 0 = control 24): the vendor default 20
+	 * unless the caller asks for another (passthru: 24, the top; ~+6 dB if the steps are 1.5 dB as on other WCDs) */
+	unsigned vol = c->analog_vol >= 1 && c->analog_vol <= 24 ? (unsigned)c->analog_vol : 20;
+	wcd_upd(WCD_HPH_L_EN, 0x1f, (uint8_t)(24 - vol));
+	wcd_upd(WCD_HPH_R_EN, 0x1f, (uint8_t)(24 - vol));
 
 	/* rx_macro_init */
 	for (unsigned n = 0; n < 3; n++) {

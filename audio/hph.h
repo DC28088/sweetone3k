@@ -15,6 +15,7 @@
 struct hph_cfg {
 	unsigned tx_dev, rx_dev;	/* SoundWire device numbers of the WCD937x TX and RX slaves */
 	int digital_db;			/* RX0/RX1 digital volume, -84..+40 dB (vendor default 0) */
+	int analog_vol;			/* "HPHL/HPHR Volume" 1..24 (vendor default 20); 0 = default */
 };
 
 int hph_codec_init(const struct hph_cfg *c);	/* wcd937x_init_reg + rx_macro_init (once) */

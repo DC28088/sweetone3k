@@ -508,13 +508,13 @@ static void out_down(void)
 	afe_cmd(b, sweet_apr_afe_port(b, sizeof(b), 0, ++token3, 0, AFE_PORT_ID_RX_CODEC_DMA_RX_0), "CDC DMA RX0 STOP");
 }
 
-static int out_up(int digital_db)
+static int out_up(int digital_db, int analog_vol)
 {
 	uint8_t b[128];
 	if (vrm_on("ldoa15", 1800, 7))		/* WCD937x cdc-vdd-buck (on demand in the driver) */
 		return 1;
 	udelay(250);
-	struct hph_cfg hc = { tx.dev_num, rx.dev_num, digital_db };
+	struct hph_cfg hc = { tx.dev_num, rx.dev_num, digital_db, analog_vol };
 	hph_codec_init(&hc);
 
 	/* AFE: CDC_DMA_RX_0 48 kHz 16-bit stereo, mask 0x3 (RX0, RX1), then port start */
@@ -644,7 +644,7 @@ static int stage3b(void)
 			q[0] = q[2] = (uint8_t)v;
 			q[1] = q[3] = (uint8_t)(v >> 8);
 		}
-	int u = out_up(-20);
+	int u = out_up(-20, 0);
 	if (u)
 		return u - 1;			/* 0 L15A, 1 AFE, 2 SMMU (as before the split) */
 
@@ -686,7 +686,7 @@ void main(uint64_t dtb)
 {
 	fb_clear(C_BLACK);
 #ifdef AUDIODIAG_PASSTHRU
-	head("SWEETONE3K PASSTHRU (M5C): GUITAR (AB13X, USB) -> HEADPHONES, CLEAN\n");
+	head("SWEETONE3K PASSTHRU (M5C): GUITAR (AB13X, USB) -> NAM A2-FULL -> HEADPHONES\n");
 #else
 	head("SWEETONE3K AUDIODIAG (M5B) STAGES 1+2+3A+3B\n");
 #endif
@@ -816,7 +816,7 @@ void main(uint64_t dtb)
 		}
 		if (s3 == 7 && !fatal) {
 #ifdef AUDIODIAG_PASSTHRU
-			head("STAGE 3P: PASSTHROUGH (AB13X -> HEADPHONES, 60 S)\n");
+			head("STAGE 3P: PASSTHROUGH (AB13X -> NAM -> HEADPHONES)\n");
 			int p3 = stage3p();
 			kprintf("%5lu STAGE 3P: RC %d\n", edge_ms(), p3);
 			s3b = p3 == 0 ? 6 : 100 + p3;
@@ -859,7 +859,7 @@ void main(uint64_t dtb)
 	fb_color(ok ? C_GREEN : C_RED);
 	if (ok && s3 == 7 && s3b == 6)
 #ifdef AUDIODIAG_PASSTHRU
-		kprintf("RESULT: PASSTHROUGH RAN 60 S: GUITAR -> HEADPHONES, NO DSP FAULT\n");
+		kprintf("RESULT: PASSTHROUGH RAN ITS FULL TIME: GUITAR -> HEADPHONES, NO DSP FAULT\n");
 #else
 		kprintf("RESULT: TONE PLAYED THROUGH THE HEADPHONE PATH: 300/300 BUFFERS, NO DSP OR SMMU FAULT\n");
 #endif

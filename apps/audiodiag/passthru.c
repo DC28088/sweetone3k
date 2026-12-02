@@ -1,12 +1,12 @@
 /*
- * M5c passthrough (included by main.c in the `passthru` build): guitar -> AB13X (USB, phone is the host) -> FIFO
- * -> ASM stream -> CDC_DMA_RX_0 -> WCD9375 headphone output. No processing yet (clean guitar), a fixed digital
- * gain. The PC's USB log is gone while the phone is the USB host: everything is kept in the RAM log and goes out
- * once the PC is plugged back in.
+ * M5c passthrough (included by main.c in the `passthru` build): guitar -> AB13X (USB, phone is the host) -> the
+ * TONE3000 A2-Full NAM engine on cpu6 (engine.c) -> FIFO -> ASM stream (low-latency mode, 2.5 ms periods) ->
+ * CDC_DMA_RX_0 -> WCD9375 headphone output, with a soft limiter. The PC's USB log is gone while the phone is the
+ * USB host: everything is kept in the RAM log and goes out once the PC is plugged back in.
  *
- * Clocks: the AB13X sends 48 samples per 1 ms frame from its own clock; the ADSP consumes 480-frame periods at the
- * codec clock. Between them a FIFO; no resampling yet. The FIFO level per second shows the drift; short reads are
- * padded (holding the last sample) and an overfull FIFO is trimmed, both counted.
+ * Clocks: the AB13X sends 48 samples per 1 ms frame from its own clock; the ADSP consumes periods at the codec
+ * clock. Between them a FIFO; no resampling yet (no drift measured over 60 s). Short reads are padded (holding the
+ * last sample) and an overfull FIFO is trimmed, both counted.
  */
 #include <string.h>
 #include "../../platform/xhci.h"
@@ -15,11 +15,12 @@
 #include "../../platform/mmu.h"
 #include "engine.h"
 
-#define PT_PARTS	3		/* in one run: clean 5 ms, clean 2.5 ms, NAM (all low-latency mode) */
-#define PT_PART_MS	20000
+#define PT_PARTS	1		/* parts[] below; A/B comparisons (runs 4-6) = more entries */
+#define PT_PART_MS	120000
 #define PT_MS		(PT_PARTS * PT_PART_MS)
 #define PT_VBUS_MAX	(PT_MS + 25000)	/* VBUS time limit (enumeration + passthrough + teardowns) */
 #define PT_DIGITAL_DB	0		/* WCD RX digital volume (run 2 at -10 dB: "faint") */
+#define PT_ANALOG_VOL	24		/* WCD "HPHL/HPHR Volume", the top (vendor default 20); USER after run 6: louder */
 #define PT_KNEE		16384		/* soft limiter: linear below -6 dBFS, approaching full scale above */
 #define PT_SLACK	144		/* FIFO margin kept after each write (3 ms) against loop/DSP jitter */
 /* at a write: more than period + slack + 2 ms waiting is trimmed to period + slack; the first writes fill every
@@ -46,9 +47,9 @@ static struct {
 /* the parts: ASM/ADM performance mode, frames per WRITE, writes queued at the ADSP, through the NAM engine,
  * output gain (Q8, 256 = 1.0) before the soft limiter */
 static const struct { const char *name; unsigned perf, frames, inflight, nam, gain_q8; } parts[PT_PARTS] = {
-	{ "CLEAN, 5 MS PERIODS", 1, 240, 2, 0, 512 },
-	{ "CLEAN, 2.5 MS PERIODS", 1, 120, 2, 0, 512 },
-	{ "NAM A2-FULL (EXAMPLE CAPTURE), 5 MS PERIODS", 1, 240, 2, 1, 512 },
+	/* the default since run 6: NAM through the A2-Full engine, low-latency mode, 2.5 ms periods (USER: 2.5 ms
+	 * "felt tighter", NAM "sounded like an amp") */
+	{ "NAM A2-FULL, 2.5 MS PERIODS", 1, 120, 2, 1, 1024 },	/* x4 into the limiter (run 6 at x2: never limited) */
 };
 
 /* ---- the engine core (cpu6) ---- */
@@ -69,6 +70,7 @@ static struct part_stats {
 	int64_t lat_sum_us;
 	uint64_t st_last_us;
 	const char *why;
+	int no_engine;
 } ps[PT_PARTS];
 
 static struct pt_sec {
@@ -77,6 +79,7 @@ static struct pt_sec {
 	uint16_t pkts, writes, pad, trim;
 	uint16_t gap_max_ms;
 	uint16_t bad, loop_max_ms;		/* capture events lost/bad; slowest main-loop pass */
+	uint16_t out_peak;			/* after gain and limiter */
 } sec[PT_SECS];
 static unsigned nsec;
 
@@ -168,6 +171,9 @@ static void fill_slot(unsigned slot)
 		}
 		if (fade_n < PT_FADE)
 			v = v * (int32_t)fade_n / PT_FADE;
+		uint16_t av = (uint16_t)(v < 0 ? -v : v);
+		if (av > sec[nsec].out_peak)
+			sec[nsec].out_peak = av;
 		fade_n++;
 		uint16_t u = (uint16_t)(int16_t)v;
 		o[f * 4 + 0] = o[f * 4 + 2] = (uint8_t)u;
@@ -360,7 +366,7 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 		dsb();
 		route_engine = 1;
 	} else if (parts[k].nam) {
-		return "NO ENGINE";
+		q->no_engine = 1;			/* the engine did not load: clean sound rather than none */
 	}
 	q->gap_min_us = 0xffffffffu;
 	uint64_t t0 = ticks(), t_otg = t0, t_adsp = t0, t_sec = t0, t_st = t0, t_loop = t0, t_last_done = 0, t_first = 0;
@@ -483,7 +489,7 @@ static int stage3p(void)
 		memset(pcm_mem + i * SWEET_PCM_STRIDE, 0, SWEET_PCM_STRIDE);
 	eng_rc = eng_start("a2full.namb");
 	kprintf("%5lu ENGINE: START %d\n", edge_ms(), eng_rc);
-	int u = out_up(PT_DIGITAL_DB);
+	int u = out_up(PT_DIGITAL_DB, PT_ANALOG_VOL);
 	kprintf("%5lu OUTPUT: %d (0 = HEADPHONE PATH UP, PCM BUFFER MAPPED)\n", edge_ms(), u);
 	if (u)
 		return 2;
@@ -505,7 +511,10 @@ static int stage3p(void)
 		why_end = "SOURCE ROLE NOT SET";
 		goto out_off;
 	}
-	say(C_YELLOW, "PHASE S: PLUG THE AB13X IN (GUITAR CONNECTED). WHEN THE SCREEN SAYS PLAY, PUT THE HEADPHONES ON CAREFULLY AND PLAY FOR 60 S (WAITING UP TO 120 S)");
+	fb_color(C_YELLOW);
+	kprintf("%5lu >>> PHASE S: PLUG THE AB13X IN (GUITAR CONNECTED). WHEN THE SCREEN SAYS PLAY, PUT THE HEADPHONES ON "
+		"CAREFULLY AND PLAY FOR %u S (WAITING UP TO 120 S)\n", edge_ms(), PT_MS / 1000);
+	fb_color(C_WHITE);
 	t = ticks();
 	while (ms_since(t) < 120000 && otg_poll(&og, PT_VBUS_MAX) == OTG_WAIT_SINK)
 		edge_poll(5);
@@ -534,8 +543,8 @@ static int stage3p(void)
 
 	apr_hook = pt_apr_hook;
 	fb_color(C_GREEN);
-	kprintf("%5lu >>> PLAY! PASSTHROUGH FOR %u S IN %u PARTS (CLEAN GUITAR). PART 1: %s\n", edge_ms(), PT_MS / 1000,
-		PT_PARTS, parts[0].name);
+	kprintf("%5lu >>> PLAY! %u S: %s%s\n", edge_ms(), PT_MS / 1000, parts[0].name,
+		parts[0].nam && eng_rc ? " - ENGINE NOT LOADED, CLEAN SOUND" : "");
 	fb_color(C_WHITE);
 	sec[0].fifo_min = 0xffff;
 	for (unsigned k = 0; k < PT_PARTS && !fatal; k++) {
@@ -594,11 +603,13 @@ out_off:
 			blocks ? (unsigned long)(sum * 1000000 / hz / blocks) : 0ul, (unsigned long)((uint64_t)mx * 1000000 / hz),
 			ENG_BLOCK * 1000 / 48, clip, ovr);
 	}
-	kprintf("OUT: GAIN CODEC %d DB, SOFT LIMITER ABOVE %u; FIFO SLACK %u SAMPLES; SMMU FSR %x; FIRST WRITE %lu MS AFTER "
-		"THE FIRST PACKET\n", PT_DIGITAL_DB, PT_KNEE, PT_SLACK, fsr,
+	kprintf("OUT: CODEC DIGITAL %d DB, HPH VOLUME %u, SOFT LIMITER ABOVE %u; FIFO SLACK %u SAMPLES; SMMU FSR %x; FIRST WRITE %lu MS AFTER "
+		"THE FIRST PACKET\n", PT_DIGITAL_DB, PT_ANALOG_VOL, PT_KNEE, PT_SLACK, fsr,
 		pt.t_first_write ? (unsigned long)((pt.t_first_write - pt.t_first_pkt) * 1000 / tick_hz()) : 0ul);
 	for (unsigned k = 0; k < PT_PARTS; k++) {
 		struct part_stats *q = &ps[k];
+		if (q->no_engine)
+			kprintf("PART %u: ENGINE NOT LOADED (START %d): PLAYED CLEAN\n", k + 1, eng_rc);
 		kprintf("PART %u (%s): END %s; PCM %s FAILED %u STATUS %x SENT %u COMPLETED %u%s; %u MS STREAMED\n", k + 1,
 			parts[k].name, q->why ? q->why : "NOT RUN", q->done ? "DONE" : "NOT DONE", q->failed, q->status, q->sent,
 			q->completed, q->adm_default ? " (DEFAULT TOPO)" : "", q->streamed_ms);
@@ -611,12 +622,13 @@ out_off:
 			(unsigned long)q->st_last_us, q->st_last_written_us);
 	}
 	rpc_line();
-	kprintf("PER SECOND: S PART FIFO-MIN FIFO-MAX IN-PEAK PKTS WRITES DONE PAD TRIM MAX-DONE-GAP-MS BAD LOOP-MAX-MS\n");
+	kprintf("PER SECOND: S PART FIFO-MIN FIFO-MAX IN-PEAK PKTS WRITES DONE PAD TRIM MAX-DONE-GAP-MS BAD LOOP-MAX-MS "
+		"OUT-PEAK\n");
 	for (unsigned i = 0; i <= nsec && i < PT_SECS; i++) {
-		kprintf("P %2u %u %5u %5u %5u %4u %3u %3u %4u %4u %3u %3u %3u\n", i, sec[i].part + 1,
+		kprintf("P %2u %u %5u %5u %5u %4u %3u %3u %4u %4u %3u %3u %3u %5u\n", i, sec[i].part + 1,
 			sec[i].fifo_min == 0xffff ? 0 : sec[i].fifo_min, sec[i].fifo_max, sec[i].peak_in, sec[i].pkts,
 			sec[i].writes, sec[i].done, sec[i].pad, sec[i].trim, sec[i].gap_max_ms, sec[i].bad,
-			sec[i].loop_max_ms);
+			sec[i].loop_max_ms, sec[i].out_peak);
 		if ((i & 7) == 7)
 			usbnet_flush(500);
 	}

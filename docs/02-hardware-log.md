@@ -764,3 +764,22 @@ CAPTURE: ... 60059 PACKETS (200 SKIPPED, 4 ZERO-LENGTH, 0 BAD) ...; 0 ERR-FATAL;
 - 2.5 ms periods work: 400 writes/s, no padding after the start; DSP pipeline 8.0 ms vs 10.9 ms at 5 ms periods.
 - NAM part adds the 48-frame block framing (up to 1 ms) + 0.44 ms processing.
 - Every part padded/trimmed only in its first second.
+
+## 2026-12-02: M5c `passthru` run 7: the default (NAM A2-Full, 2.5 ms periods) for 2 minutes, louder
+
+Image `13ccd813…`: one part, NAM through the engine, low-latency mode, 2.5 ms periods, 120 s; louder after the
+USER's request: WCD "HPHL/HPHR Volume" 24 (the top; vendor default 20) and software x4 into the soft limiter
+(run 6: x2, never limited); per-second output peak. OBSERVED:
+
+```text
+ENGINE (A2-FULL ON CPU6): 119801 BLOCKS OF 48, PER BLOCK MEAN 441 US MAX 459 US (BUDGET 1000 US), 0 CLIPPED, 0 INPUT OVERRUNS
+OUT: CODEC DIGITAL 0 DB, HPH VOLUME 24, SOFT LIMITER ABOVE 16384; ...
+PART 1 (NAM A2-FULL, 2.5 MS PERIODS): END TIME; PCM DONE FAILED 0 STATUS 0 SENT 47920 COMPLETED 47920; 119793 MS STREAMED
+PART 1: GAIN X1024/256, 47920 WRITES, 216 PADDED, 120 TRIMMED, 29343 LIMITED; WRITE-DONE GAP 620..4874 US
+PART 1: DSP PIPELINE (WRITTEN - SESSION TIME) 6500..9500 US, MEAN 7976 US OVER 472 READINGS (0 REFUSED)
+CAPTURE: ... 120014 PACKETS (200 SKIPPED, 4 ZERO-LENGTH, 0 BAD) ...; 0 ERR-FATAL
+```
+
+- Two minutes clean: padding only in seconds 0 and 2 (216 samples), 0 lost packets, loop at most 2 ms per pass.
+- Output peaks per second: max 24,909 (-2.4 dBFS), typically ~18,000 (-5 dBFS); 0.5 % of samples in the
+  limiter. Software gain is now at the top: more level needs codec/analog gain or a hotter model input.
