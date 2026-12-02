@@ -92,6 +92,13 @@ uint32_t log_read(uint64_t *pos, char *out, uint32_t max)
 
 int log_pending(uint64_t pos) { return pos < log_pos; }
 
+/* Bulk data for the USB log only (not drawn): the caller paces it with usbnet_flush so the ring does not overrun. */
+void log_write(const char *p, uint32_t n)
+{
+	while (n--)
+		log_ring[log_pos++ % LOG_RING] = *p++;
+}
+
 static unsigned cur_row, cur_col;
 static uint32_t cur_fg = C_WHITE;
 

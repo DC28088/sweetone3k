@@ -31,11 +31,13 @@ CHECK_RELOCS = bad=$$($(READELF) -rW $@ | grep -E '^[0-9a-f]+ ' | grep -v R_AARC
 PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c platform/usbnet.c platform/spmi.c
 BOOTDIAG_SRC := apps/bootdiag/main.c $(PLATFORM_SRC)
 
-.PHONY: all bootdiag enginetest audiodiag usbdiag usbvbus clean
+.PHONY: all bootdiag enginetest audiodiag usbdiag usbvbus usbhost usbclk clean
 all: bootdiag enginetest
 audiodiag: $(BUILD)/audiodiag/boot.img
 usbdiag: $(BUILD)/usbdiag/boot.img
 usbvbus: $(BUILD)/usbvbus/boot.img
+usbhost: $(BUILD)/usbhost/boot.img
+usbclk: $(BUILD)/usbclk/boot.img
 bootdiag: $(BUILD)/bootdiag/boot.img
 enginetest: $(BUILD)/enginetest/boot.img
 
@@ -212,6 +214,59 @@ $(UV)/Image: $(UV)/image.elf
 	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
 
 $(UV)/boot.img: $(UV)/Image $(BUILD)/ramdisk-empty.gz
+	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
+	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
+	sha256sum $@ | tee $@.sha256
+
+# ---- usbclk (M5a): xHCI frame-clock test, hands-free, no VBUS (no SPMI writes) ----
+UC      := $(BUILD)/usbclk
+UC_SRC  := apps/usbclk/main.c $(PLATFORM_SRC) platform/xhci.c
+UC_OBJ  := $(UC)/start.o $(patsubst %.c,$(UC)/%.o,$(UC_SRC))
+
+$(UC)/start.o: boot/start.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(UC)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(UC)/image.elf: $(UC_OBJ) boot/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) $(UC_OBJ) -o $@
+	@$(CHECK_RELOCS)
+
+$(UC)/Image: $(UC)/image.elf
+	$(OBJCOPY) -O binary $< $@
+	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
+
+$(UC)/boot.img: $(UC)/Image $(BUILD)/ramdisk-empty.gz
+	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
+	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
+	sha256sum $@ | tee $@.sha256
+
+# ---- usbhost (M5a step 3): usbvbus + xHCI host on the DWC3, enumerates the AB13X (descriptors) ----
+UH      := $(BUILD)/usbhost
+UH_SRC  := $(UD_SRC) platform/xhci.c
+UH_OBJ  := $(UH)/start.o $(patsubst %.c,$(UH)/%.o,$(UH_SRC))
+UHFLAGS := -DUSBDIAG_VBUS=1 -DUSBDIAG_HOST=1 -DSPMI_ALLOW_OTG=1
+
+$(UH)/start.o: boot/start.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(UH)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(UHFLAGS) -c $< -o $@
+
+$(UH)/image.elf: $(UH_OBJ) boot/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) $(UH_OBJ) -o $@
+	@$(CHECK_RELOCS)
+
+$(UH)/Image: $(UH)/image.elf
+	$(OBJCOPY) -O binary $< $@
+	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
+
+$(UH)/boot.img: $(UH)/Image $(BUILD)/ramdisk-empty.gz
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
 	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
 	sha256sum $@ | tee $@.sha256

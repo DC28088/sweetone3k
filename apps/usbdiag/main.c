@@ -14,6 +14,9 @@
 #include "../../platform/fb.h"
 #include "../../platform/spmi.h"
 #include "../../platform/usbnet.h"
+#ifdef USBDIAG_HOST
+#include "../../platform/xhci.h"
+#endif
 
 #ifndef BUILD_ID
 #define BUILD_ID "unknown"
@@ -171,7 +174,11 @@ static int vbus_gone(void) { return !vbus(); }
 #define R_OTG_ILIM	0x1152
 #define R_OTG_CFG	0x1153
 #define R_MODE		0x1544
+#ifdef USBDIAG_HOST
+#define VBUS_MAX_MS	30000		/* enumeration + 15 s capture */
+#else
 #define VBUS_MAX_MS	20000
+#endif
 static uint8_t abl_ilim, abl_otgcfg, abl_mode;
 static volatile int otg_touched;
 
@@ -211,6 +218,325 @@ static struct {
 	uint32_t polls, max_poll_us;
 } vb;
 
+#ifdef USBDIAG_HOST
+/* Step 3: with VBUS on, hand the DWC3 to xHCI, enumerate the AB13X (descriptors only), hand it back. */
+static struct xhci_result xr;
+static int host_done, host_rc, host_restart = -99;
+static uint32_t host_t0, host_t1;
+static uint64_t t_vbus_on;
+
+static int host_ok(void)		/* called by the xHCI waits: VBUS may stay on? */
+{
+	uint8_t misc = 0, src = 0, dcdc = 0;
+	rd(0x150b, &misc);
+	rd(0x1508, &src);
+	rd(0x1110, &dcdc);
+	return (misc & 1) && (misc & 0x40) && (src & 0x0c) && !(dcdc & 7) && ms_since(t_vbus_on) < VBUS_MAX_MS;
+}
+
+/* ---- capture: 15 s from the AB13X's isoch IN endpoint, analysed per packet ---- */
+#define CAP_MS		15000
+#define NWIN		200			/* 100 ms windows */
+static struct xhci_audio au;
+static int au_rc = -99, au_found;
+static uint32_t cap_t0, cap_t1;
+static struct {
+	uint32_t pkts, zero, cc[32], len_min, len_max, len_hist[4];	/* lengths: <96, 96, >96 (bytes), 0 */
+	uint64_t samples, t_first, t_last, sq;
+	int64_t sum;
+	uint32_t peak;
+	int aborted;
+} cap;
+static struct { uint16_t peak, rms; } win[NWIN];
+static unsigned nwin;
+static uint64_t win_t0, win_sq;
+static uint32_t win_n, win_peak;
+
+static uint32_t isqrt64(uint64_t v)
+{
+	uint64_t r = 0, b = 1ull << 62;
+	while (b > v)
+		b >>= 2;
+	while (b) {
+		if (v >= r + b) {
+			v -= r + b;
+			r = (r >> 1) + b;
+		} else {
+			r >>= 1;
+		}
+		b >>= 2;
+	}
+	return (uint32_t)r;
+}
+
+/* -dB below full scale (32768), 1 dB steps, 0..120 */
+static unsigned dbfs(uint32_t x)
+{
+	uint64_t thr = 32768ull << 16;
+	for (unsigned k = 0; k < 120; k++) {
+		if (((uint64_t)x << 16) >= thr)
+			return k;
+		thr = thr * 58409 >> 16;		/* x 10^(-1/20) */
+	}
+	return 120;
+}
+
+static void win_close(void)
+{
+	if (nwin < NWIN && win_n) {
+		win[nwin].peak = (uint16_t)win_peak;
+		win[nwin].rms = (uint16_t)isqrt64(win_sq / win_n);
+		nwin++;
+	}
+	win_sq = 0, win_n = 0, win_peak = 0;
+}
+
+/* The raw capture (mono S16LE), dumped over the USB log after the PC is back (tools/rawlog.py makes a WAV of it). */
+#define REC_MAX		(48000u * 16u)
+static int16_t rec[REC_MAX];
+static uint32_t rec_n;
+
+static void on_packet(const uint8_t *p, unsigned len, unsigned cc)
+{
+	cap.cc[cc < 32 ? cc : 31]++;
+	if (!p)
+		return;
+	uint64_t now = ticks();
+	cap.pkts++;
+	if (!cap.t_first)
+		cap.t_first = now, win_t0 = now;
+	cap.t_last = now;
+	if (!len)
+		cap.zero++;
+	if (cap.pkts == 1 || len < cap.len_min)
+		cap.len_min = len;
+	if (len > cap.len_max)
+		cap.len_max = len;
+	cap.len_hist[len == 0 ? 3 : len < 96 ? 0 : len == 96 ? 1 : 2]++;
+	for (unsigned i = 0; i + 1 < len; i += 2) {
+		int32_t v = (int16_t)(p[i] | p[i + 1] << 8);
+		uint32_t a = (uint32_t)(v < 0 ? -v : v);
+		cap.samples++;
+		if (rec_n < REC_MAX)
+			rec[rec_n++] = (int16_t)v;
+		cap.sum += v;
+		cap.sq += (uint64_t)((int64_t)v * v);
+		if (a > cap.peak)
+			cap.peak = a;
+		if (a > win_peak)
+			win_peak = a;
+		win_sq += (uint64_t)((int64_t)v * v);
+		win_n++;
+	}
+	if (now - win_t0 >= tick_hz() / 10) {
+		win_close();
+		win_t0 = now;
+	}
+}
+
+/* the AS interface with an isoch IN endpoint (alt > 0), from the configuration descriptor */
+static int find_capture(struct xhci_audio *a)
+{
+	unsigned iface = 0, alt = 0, cls = 0, sub = 0;
+	for (unsigned o = 0; o + 2 <= xr.cfg_len && xr.cfg[o] >= 2; o += xr.cfg[o]) {
+		const uint8_t *q = xr.cfg + o;
+		if (o + q[0] > xr.cfg_len)
+			break;
+		if (q[1] == 4 && q[0] >= 9)
+			iface = q[2], alt = q[3], cls = q[5], sub = q[6];
+		else if (q[1] == 5 && q[0] >= 7 && cls == 1 && sub == 2 && alt && (q[2] & 0x80) && (q[3] & 3) == 1) {
+			a->iface = (uint8_t)iface, a->alt = (uint8_t)alt, a->ep = q[2];
+			a->mps = (uint16_t)(q[4] | q[5] << 8), a->interval = q[6] ? q[6] : 1;
+			a->avg_len = 96, a->rate = 48000, a->fu_id = 5;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static uint64_t mf_total, mf_t0, mf_t1;
+
+static void capture(void)
+{
+	au_found = find_capture(&au);
+	if (!au_found)
+		return;
+	cap_t0 = (uint32_t)now_ms();
+	au_rc = xhci_audio_start(&au);
+	if (!au_rc) {
+		uint64_t t = ticks(), tc = ticks();
+		uint32_t mf_last = xhci_mfindex();
+		mf_t0 = t;
+		while (ms_since(t) < CAP_MS) {
+			xhci_audio_poll(on_packet);
+			uint32_t mf = xhci_mfindex();
+			mf_total += (mf - mf_last) & 0x3fff;
+			mf_last = mf;
+			if (ms_since(tc) >= 5) {
+				tc = ticks();
+				if (!host_ok()) {
+					cap.aborted = 1;
+					break;
+				}
+			}
+		}
+		mf_t1 = ticks();
+		win_close();
+	}
+	cap_t1 = (uint32_t)now_ms();
+}
+
+static void print_capture(void)
+{
+	kprintf("CAPTURE: FOUND %d IFACE %u ALT %u EP %02x MPS %u INTERVAL %u; START RC %d (SETCFG %u CFGEP %u SETIF %u "
+		"SETCUR %u GETCUR %u RATE READ %u); FU5 MUTE %u (CC %u) VOLUME %d/256 DB (CC %u)\n", au_found, au.iface, au.alt,
+		au.ep, au.mps, au.interval, au_rc, au.cc_setcfg, au.cc_cfgep, au.cc_setif, au.cc_setcur, au.cc_getcur,
+		au.rate_read, au.mute, au.cc_mute, au.vol, au.cc_vol);
+	if (au_rc)
+		return;
+	uint64_t dt = cap.t_last - cap.t_first;
+	uint64_t rate_mhz = dt ? (cap.samples - cap.samples / (cap.pkts ? cap.pkts : 1)) * tick_hz() * 1000 / dt : 0;
+	kprintf("CAPTURE: %u MS, %u PACKETS (%u EMPTY), %lu SAMPLES; LENGTHS %u..%u (<96: %u, 96: %u, >96: %u); %s\n",
+		cap_t1 - cap_t0, cap.pkts, cap.zero, (unsigned long)cap.samples, cap.len_min, cap.len_max, cap.len_hist[0],
+		cap.len_hist[1], cap.len_hist[2], cap.aborted ? "ABORTED (PORT/VBUS CHECK)" : "RAN TO THE END");
+	kprintf("CAPTURE: MEASURED RATE %lu.%03lu HZ (AGAINST CNTVCT); COMPLETION CODES:", (unsigned long)(rate_mhz / 1000),
+		(unsigned long)(rate_mhz % 1000));
+	for (unsigned i = 0; i < 32; i++)
+		if (cap.cc[i])
+			kprintf(" %u x%u", i, cap.cc[i]);
+	kprintf("\n");
+	uint32_t rms = cap.samples ? isqrt64(cap.sq / cap.samples) : 0;
+	int32_t dc = cap.samples ? (int32_t)(cap.sum / (int64_t)cap.samples) : 0;
+	unsigned resyncs = 0, missed = 0;
+	xhci_audio_stats(&resyncs, &missed);
+	uint32_t pps10 = dt ? (uint32_t)((uint64_t)(cap.pkts - 1) * tick_hz() * 10 / dt) : 0;
+	kprintf("CAPTURE: %u.%u PACKETS/S (EXPECTED 1000), SCHEDULE RESTARTS %u, MISSED-SERVICE TDS %u\n", pps10 / 10,
+		pps10 % 10, resyncs, missed);
+	kprintf("CAPTURE: MFINDEX %lu MICROFRAMES/S (EXPECTED 8000)\n",
+		(unsigned long)(mf_t1 > mf_t0 ? mf_total * tick_hz() / (mf_t1 - mf_t0) : 0));
+	kprintf("CAPTURE: PEAK %u (-%u DBFS), RMS %u (-%u DBFS), DC %d\n", cap.peak, dbfs(cap.peak), rms, dbfs(rms), dc);
+	kprintf("LEVELS PER 100 MS (PEAK/RMS IN -DBFS), %u WINDOWS:\n", nwin);
+	for (unsigned i = 0; i < nwin; i += 10) {
+		kprintf("L %5u MS:", i * 100);
+		for (unsigned j = i; j < nwin && j < i + 10; j++)
+			kprintf(" %3u/%3u", dbfs(win[j].peak), dbfs(win[j].rms));
+		kprintf("\n");
+		usbnet_flush(200);
+	}
+}
+
+static unsigned b64(char *o, const uint8_t *p, unsigned n)
+{
+	static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	unsigned k = 0;
+	for (unsigned i = 0; i < n; i += 3) {
+		uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+		o[k++] = t[v >> 18 & 63], o[k++] = t[v >> 12 & 63];
+		o[k++] = i + 1 < n ? t[v >> 6 & 63] : '=';
+		o[k++] = i + 2 < n ? t[v & 63] : '=';
+	}
+	return k;
+}
+
+/* "R <sample offset> <base64 of 384 samples>" lines into the log ring only (not the screen), paced by the USB link. */
+static void dump_raw(void)
+{
+	if (!rec_n || !usbnet_ready())
+		return;
+	kprintf("RAW BEGIN %u SAMPLES, 48000 HZ, MONO S16LE (LOG ONLY)\n", rec_n);
+	usbnet_flush(1000);
+	static char line[32 + 1024 + 2];
+	uint32_t sum = 0, lines = 0;
+	for (uint32_t i = 0; i < rec_n; i += 384) {
+		unsigned n = rec_n - i < 384 ? rec_n - i : 384;
+		unsigned k = 0;
+		line[k++] = 'R', line[k++] = ' ';
+		for (int sh = 20; sh >= 0; sh -= 4)
+			line[k++] = "0123456789abcdef"[(i >> sh) & 15];
+		line[k++] = ' ';
+		k += b64(line + k, (const uint8_t *)(rec + i), n * 2);
+		line[k++] = '\n';
+		log_write(line, k);
+		for (unsigned j = 0; j < n; j++)
+			sum += (uint16_t)rec[i + j];
+		if ((++lines & 15) == 0) {
+			usbnet_flush(3000);
+			if (!usbnet_ready()) {
+				kprintf("RAW ABORTED AT %u (USB LOG GONE)\n", i);
+				return;
+			}
+		}
+	}
+	usbnet_flush(3000);
+	kprintf("RAW END %u SAMPLES, %u LINES, SUM %x\n", rec_n, lines, sum);
+}
+
+static void hexdump(const char *tag, const uint8_t *p, unsigned n)
+{
+	for (unsigned o = 0; o < n; o += 32) {
+		kprintf("%s %03x:", tag, o);
+		for (unsigned i = o; i < n && i < o + 32; i++)
+			kprintf(" %02x", p[i]);
+		kprintf("\n");
+		usbnet_flush(200);
+	}
+}
+
+static void print_host(void)
+{
+	kprintf("HOST: RC %d STAGE %d ERR %d IN %u MS; DWC3 GSNPSID %x GCTL BEFORE %x; RESTART DEVICE MODE %d\n", host_rc,
+		xr.stage, xr.err, host_t1 - host_t0, xr.gsnpsid, xr.gctl_before, host_restart);
+	kprintf("XHCI %x: HCS1 %x HCS2 %x HCC1 %x PAGESIZE %x SCRATCH %u; USB2 PORTS %u+%u, USB3 PORTS %u+%u\n",
+		xr.hciversion, xr.hcs1, xr.hcs2, xr.hcc1, xr.pagesize, xr.nscratch, xr.usb2_port, xr.usb2_count,
+		xr.usb3_port, xr.usb3_count);
+	kprintf("PORTSC: AFTER RUN %x, CONNECT %x AFTER %u MS, AFTER RESET %x (%u MS); SPEED %d (%s)\n", xr.portsc_run,
+		xr.portsc_conn, xr.connect_ms, xr.portsc_reset, xr.reset_ms, xr.speed,
+		xr.speed == 1 ? "FULL" : xr.speed == 2 ? "LOW" : xr.speed == 3 ? "HIGH" : xr.speed == 4 ? "SUPER" : "-");
+	kprintf("SLOT %d; CC ENABLE %u ADDRESS %u EVAL %u; DEV8 %u DEV18 %u CFG9 %u CFG %u\n", xr.slot, xr.cc_enable,
+		xr.cc_address, xr.cc_eval, xr.cc_dev8, xr.cc_dev18, xr.cc_cfg9, xr.cc_cfg);
+	kprintf("FRAME CLOCK: MOCK UTMI CFG %x -> %x (RC %d); GUCTL %08x GFLADJ %08x\n", xr.utmi_cfg_found, xr.utmi_cfg_set,
+		xr.utmi_rc, xr.guctl, xr.gfladj);
+	kprintf("EP0 HALTS RECOVERED %u (LAST CC %u; RESET EP CC %u, SET DEQ CC %u)\n", xr.ep0_errors, xr.ep0_last_cc,
+		xr.cc_reset_ep, xr.cc_set_deq);
+	if (xr.stage < 9)
+		return;
+	const uint8_t *d = xr.dev;
+	kprintf("DEVICE: USB %x.%02x CLASS %x/%x/%x EP0 %u, VID:PID %04x:%04x REL %x, CONFIGS %u\n", d[3], d[2], d[4], d[5],
+		d[6], d[7], d[8] | d[9] << 8, d[10] | d[11] << 8, d[12] | d[13] << 8, d[17]);
+	hexdump("DEV", d, 18);
+	if (!xr.cfg_len)
+		return;
+	hexdump("CFG", xr.cfg, xr.cfg_len);
+	unsigned cur_class = 0, cur_sub = 0;
+	for (unsigned o = 0; o + 2 <= xr.cfg_len && xr.cfg[o] >= 2; o += xr.cfg[o]) {
+		const uint8_t *q = xr.cfg + o;
+		unsigned len = q[0], type = q[1];
+		if (o + len > xr.cfg_len)
+			break;
+		if (type == 2 && len >= 9)
+			kprintf("  CONFIG %u: %u INTERFACES, ATTR %x, MAXPOWER %u MA\n", q[5], q[4], q[7], q[8] * 2u);
+		else if (type == 4 && len >= 9) {
+			cur_class = q[5], cur_sub = q[6];
+			kprintf("  INTERFACE %u ALT %u: CLASS %x/%x/%x, %u ENDPOINTS\n", q[2], q[3], q[5], q[6], q[7], q[4]);
+		} else if (type == 5 && len >= 7)
+			kprintf("    ENDPOINT %02x: ATTR %x (%s), MAXPACKET %u, INTERVAL %u\n", q[2], q[3],
+				(q[3] & 3) == 1 ? "ISOCH" : (q[3] & 3) == 2 ? "BULK" : (q[3] & 3) == 3 ? "INTERRUPT" : "CONTROL",
+				q[4] | q[5] << 8, q[6]);
+		else if (type == 0x24 && cur_class == 1 && cur_sub == 2 && len >= 8 && q[2] == 2) {
+			kprintf("    FORMAT TYPE %u: %u CHANNELS, %u BYTES/SUBFRAME, %u BITS, RATES:", q[3], q[4], q[5], q[6]);
+			unsigned n = q[7];
+			for (unsigned i = 0; i < n && 8 + 3 * i + 2 < len; i++)
+				kprintf(" %u", q[8 + 3 * i] | q[9 + 3 * i] << 8 | (unsigned)q[10 + 3 * i] << 16);
+			kprintf("%s\n", n ? "" : " CONTINUOUS");
+		} else if (type == 0x24 && cur_class == 1 && cur_sub == 1 && len >= 3)
+			kprintf("    AC SUBTYPE %u (ID %u)\n", q[2], len >= 4 ? q[3] : 0);
+		else if (type == 0x24 && cur_class == 1 && cur_sub == 2 && len >= 3 && q[2] == 1 && len >= 7)
+			kprintf("    AS GENERAL: TERMINAL %u, FORMAT TAG %x\n", q[3], q[5] | q[6] << 8);
+		usbnet_flush(100);
+	}
+}
+#endif
+
 static void vbus_step(uint8_t ilim, uint8_t otgcfg, uint8_t mode)
 {
 	abl_ilim = ilim, abl_otgcfg = otgcfg, abl_mode = mode;
@@ -237,7 +563,11 @@ static void vbus_step(uint8_t ilim, uint8_t otgcfg, uint8_t mode)
 	}
 	vb.configured = 1;
 	phase = 'S';
+#ifdef USBDIAG_HOST
+	say(C_YELLOW, "PHASE S: PLUG THE AB13X (GUITAR CONNECTED) IN NOW. PLAY FOR ABOUT 10 S, THEN MUTE THE STRINGS AND WAIT UNTIL THIS SCREEN SAYS TO UNPLUG IT (WAITING UP TO 120 S)");
+#else
 	say(C_YELLOW, "PHASE S: PLUG THE AB13X IN NOW AND LEAVE IT IN UNTIL THIS SCREEN SAYS TO UNPLUG IT (VBUS ON FOR 20 S ONCE DETECTED; WAITING UP TO 120 S)");
+#endif
 	quiet = 1;
 	uint64_t t0 = ticks(), tp = 0, t_on = 0;
 	for (;;) {
@@ -250,8 +580,25 @@ static void vbus_step(uint8_t ilim, uint8_t otgcfg, uint8_t mode)
 			rd(0x1310, &usbin);
 		int sink = (misc & 1) && (misc & 0x40) && (src & 0x0c);	/* attached, we are source, Rd seen */
 		if (vb.on) {
+#ifdef USBDIAG_HOST
+			if (!host_done && sink && !(dcdc & 7) && ms_since(t_on) >= 300) {	/* VBUS settled, device powered */
+				t_vbus_on = t_on;
+				host_t0 = (uint32_t)now_ms();
+				usbnet_stop();
+				host_rc = xhci_probe(&xr, host_ok);
+				if (!host_rc)
+					capture();
+				xhci_stop();
+				host_t1 = (uint32_t)now_ms();
+				host_done = 1;
+				continue;		/* re-read the port before deciding */
+			}
+			const char *why = !sink ? "SINK DETACHED" : (dcdc & 7) ? "OTG FAULT BIT" :
+				host_done ? "HOST STEP DONE" : ms_since(t_on) >= VBUS_MAX_MS ? "TIME LIMIT" : 0;
+#else
 			const char *why = !sink ? "SINK DETACHED" : (dcdc & 7) ? "OTG FAULT BIT" :
 				ms_since(t_on) >= VBUS_MAX_MS ? "TIME LIMIT" : 0;
+#endif
 			if (why) {
 				spmi_write(0, R_OTG_CMD, 0);
 				vb.on = 0;
@@ -293,6 +640,10 @@ static void vbus_step(uint8_t ilim, uint8_t otgcfg, uint8_t mode)
 	quiet = 0;
 	vb.restored = !restore();
 	otg_touched = 0;
+#ifdef USBDIAG_HOST
+	if (host_done)
+		host_restart = usbnet_restart();
+#endif
 	kprintf("VBUS STEP: SINK %s AT %u MS (SRC_STS %x MISC %x), VBUS ON %u -> OFF %u MS (%u MS), OFF BECAUSE: %s; "
 		"DCDC_RT AT OFF %x; %u POLLS, SLOWEST %u US; REGISTERS RESTORED: %s\n",
 		vb.sink_seen ? "SEEN" : "NOT SEEN", vb.t_sink, vb.src_at_on, vb.misc_at_on, vb.t_on, vb.t_off,
@@ -311,7 +662,9 @@ void main(uint64_t dtb)
 	t_boot = ticks();
 	fb_clear(C_BLACK);
 	fb_color(C_GREEN);
-#ifdef USBDIAG_VBUS
+#if defined(USBDIAG_HOST)
+	fb_puts("SWEETONE3K USBDIAG (M5A) STEP 3: VBUS + XHCI HOST, ENUMERATE THE AB13X\n");
+#elif defined(USBDIAG_VBUS)
 	fb_puts("SWEETONE3K USBDIAG (M5A) STEP 2: SOURCE ROLE + VBUS FOR THE AB13X (NO USB HOST)\n");
 #else
 	fb_puts("SWEETONE3K USBDIAG (M5A) DRY RUN: TYPE-C STATUS, READ-ONLY\n");
@@ -409,8 +762,15 @@ void main(uint64_t dtb)
 	kprintf("USB LOG: RESETS %u CONNECTS %u RX %u TX %u ERRORS %u; SPMI READ ERRORS %d\n", s->resets, s->connects,
 		s->rx_frames, s->tx_frames, s->errors, read_errors);
 #ifdef USBDIAG_VBUS
+#ifdef USBDIAG_HOST
+	print_host();
+	print_capture();
+	dump_raw();
+	int ok = !au_rc && !cap.aborted && cap.pkts > CAP_MS * 9 / 10 && cap.pkts < CAP_MS * 11 / 10 && gone && back && !read_errors && vb.configured && vb.sink_seen && vb.restored && host_done && !host_rc;
+#else
 	int ok = gone && back && !read_errors && vb.configured && vb.sink_seen && vb.restored && vb.why_off &&
 		vb.why_off[0] == 'T';
+#endif
 	fb_color(ok ? C_GREEN : C_RED);
 	if (!vb.configured && !vb.aborted)
 		kprintf("RESULT: VBUS STEP NOT RUN (THE PC WAS NOT UNPLUGGED); NOTHING WRITTEN\n");

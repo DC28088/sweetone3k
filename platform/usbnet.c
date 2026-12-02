@@ -551,6 +551,35 @@ int usbnet_start(void)
 }
 
 int usbnet_reboot_requested(void) { return u.reboot_req; }
+/* Hand the controller to someone else (host mode): halt the device controller; usbnet_poll does nothing after. */
+void usbnet_stop(void)
+{
+	if (!u.started)
+		return;
+	dwr(DCTL, drd(DCTL) & ~DCTL_RUN_STOP);
+	uint64_t t0 = ticks();
+	while (!(drd(DSTS) & DSTS_DEVCTRLHLT) && ms_since(t0) < 500)
+		;
+	u.started = 0;
+}
+
+/* Device mode again after someone else used the controller: the log continues from the last datagram the PC took. */
+int usbnet_restart(void)
+{
+	u.started = 0;
+	u.configured = 0;
+	u.data_alt = 0;
+	u.tx_busy = 0;
+	u.host_seen = 0;
+	u.tx_is_log = 0;
+	u.log_sent = u.log_acked;
+	u.state = EP0_SETUP;
+	for (unsigned i = 0; i < sizeof(u.resource); i++)
+		u.resource[i] = 0;
+	dwr(GCTL, (drd(GCTL) & ~(3u << 12)) | (2u << 12));	/* PRTCAPDIR = device */
+	return usbnet_start();
+}
+
 int usbnet_ready(void) { return u.started && u.configured && u.data_alt == 1 && u.host_seen; }
 const struct usbnet_stats *usbnet_stats(void) { return &u.st; }
 

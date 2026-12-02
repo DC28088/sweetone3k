@@ -410,6 +410,66 @@ RESULT: VBUS STEP OK: SINK DETECTED, VBUS ON 20004 MS, OFF BECAUSE TIME LIMIT, A
 - Consequence for host mode (INFERENCE): the port must be switched from sink-only to source (or DRP), OTG enable
   to software control, and then the OTG boost enabled by our code. Not done yet: needs the user's review.
 
+## 2026-12-02: M5a `usbhost` run 1: the AB13X enumerates over our own xHCI host
+
+Image `ddcb373f…` (`483dd20-dirty`, `make usbhost`): usbvbus + `platform/xhci.c` (polled xHCI on the DWC3: core
+soft reset, PRTCAPDIR = host, QSCRATCH VBUS override off, stock-DT quirks dis_u2_susphy / dis_enblslpm /
+disable-clk-gating; HCRST, 1 scratchpad page, command ring, event ring, Enable Slot, Address Device, GET_DESCRIPTOR).
+After the host step the DWC3 goes back to device mode (`usbnet_restart`) for the USB log. OBSERVED:
+
+```text
+VBUS STEP: SINK SEEN AT 18799 MS ..., VBUS ON 18799 -> OFF 19990 MS (1191 MS), OFF BECAUSE: HOST STEP DONE; DCDC_RT AT OFF 0
+HOST: RC 0 STAGE 11 ERR 0 IN 888 MS; DWC3 GSNPSID 5533320a GCTL BEFORE 112000; RESTART DEVICE MODE 0
+XHCI 110: HCS1 2000340 HCS2 c0000f1 HCC1 230fe65 PAGESIZE 1 SCRATCH 1; USB2 PORTS 1+1, USB3 PORTS 2+1
+PORTSC: AFTER RUN 2a0, CONNECT 206e1 AFTER 207 MS, AFTER RESET 220603 (50 MS); SPEED 1 (FULL)
+SLOT 1; CC ENABLE 1 ADDRESS 1 EVAL 1; DEV8 1 DEV18 1 CFG9 1 CFG 1
+DEVICE: USB 2.00 CLASS 0/0/0 EP0 64, VID:PID 001f:0b21 REL 100, CONFIGS 1
+```
+
+- DWC3 3.20a (GSNPSID 0x5533320a); xHCI 1.10, 64-byte contexts, one USB 2 port (1) and one USB 3 port (2). HCRST
+  completed although the USB 3 PHY was never touched by us.
+- The AB13X connected 207 ms after RUN, port reset 50 ms, **full speed**; EP0 64 bytes (Evaluate Context worked).
+- Configuration (221 bytes, 4 interfaces, 100 mA): AC interface 0 (input terminal 4 -> **feature unit 5**, mute +
+  volume on the master channel -> output terminal 6; playback path 1 -> FU 2 -> 3); **capture = interface 2 alt 1:
+  1 channel, 16 bit, 48000 Hz only, isoch IN EP 0x83 (asynchronous), max 208 bytes, interval 1 (1 ms)**, endpoint
+  supports a sampling-frequency control; playback = interface 1 alt 1, 2 channels, 44100/48000, isoch OUT EP 0x03
+  (adaptive); HID interface 3 with interrupt EP 0x82.
+- The whole host step needed VBUS for 1.19 s. The PC enumerated normally afterwards (the controller back in device mode).
+- Next (built, `87ca5ac3…`): SET_CONFIGURATION, Configure Endpoint (isoch IN), SET_INTERFACE 2/1, SET_CUR 48 kHz,
+  15 s of isoch capture with per-packet analysis (levels per 100 ms, measured rate against CNTVCT, completion codes).
+
+## 2026-12-02: M5a `usbhost` run 2: isochronous capture streams, but 3.1x too many packets (SIA scheduling)
+
+Image `87ca5ac3…` (`483dd20-dirty`): run 1 + SET_CONFIGURATION 1, Configure Endpoint (DCI 7, isoch IN, interval
+field 3 = 2^3 x 125 us), SET_INTERFACE 2/1, SET_CUR 48 kHz, 32 isoch TDs with **SIA = 1** (start as soon as
+possible), polled for 15 s. Guitar connected and played. OBSERVED:
+
+```text
+CAPTURE: FOUND 1 IFACE 2 ALT 1 EP 83 MPS 208 INTERVAL 1; START RC 0 (SETCFG 1 CFGEP 1 SETIF 1 SETCUR 1 GETCUR 1 RATE READ 48000); FU5 MUTE 0 (CC 1) VOLUME 8191/256 DB (CC 1)
+CAPTURE: 15005 MS, 46874 PACKETS (28 EMPTY), 2248608 SAMPLES; LENGTHS 0..96 (<96: 0, 96: 46846, >96: 0); RAN TO THE END
+CAPTURE: MEASURED RATE 149909.795 HZ (AGAINST CNTVCT); COMPLETION CODES: 13 x46874
+CAPTURE: PEAK 7749 (-13 DBFS), RMS 214 (-44 DBFS), DC -1
+```
+
+- Every control request succeeded; the rate reads back as 48000; FU 5 is unmuted at volume 8191 (+32 dB), as left on the PC.
+- Streaming ran the full 15 s without a single error event (all short-packet completions, 96 bytes = 48 samples).
+- **3124 packets/s instead of 1000** (one per 320 us). INFERENCE: with SIA this DWC3 does not hold back the next TD
+  until the next 1 ms service interval, so it issues INs back to back, limited by our polling. The AB13X answered each
+  one with 96 bytes, so the data is not usable as 48 kHz audio. Linux sets explicit Frame IDs when HCC1.CFC is set
+  (it is: HCC1 bit 11), so the next image does the same: one TD per 1 ms frame, starting MFINDEX/8 + 4.
+- Levels (from that stream, so only rough): −40 dBFS peaks for the first 4 s, −27…−33 dBFS peaks afterwards.
+
+## 2026-12-02: M5a `usbhost` run 3: transaction error on the configuration read (no capture)
+
+Image `9faa73ea…` (`483dd20-dirty`): run 2 with explicit Frame IDs, plus a raw dump of the capture over the USB log
+(`tools/rawlog.py` makes a WAV of it). OBSERVED: `DEV8 1 DEV18 1 CFG9 1 CFG 4`, i.e. the 221-byte GET_DESCRIPTOR
+(configuration) ended in **USB Transaction Error** even after the controller's own three retries (EP0 CErr 3), so
+the probe stopped at stage 10 and nothing was streamed. VBUS on 1.20 s, registers restored, PC log back.
+The same read worked in runs 1 and 2. INFERENCE: a burst of bus errors right after plug-in (connector settling or a
+VBUS dip). A transaction error also halts EP0 in xHCI, and the code had no recovery. The next image
+(`53c022d1…`) recovers EP0 (Reset Endpoint + Set TR Dequeue Pointer) and repeats a control transfer up to three
+times after babble or a transaction error, and reports how many halts it recovered.
+
 ## 2026-12-01: guitar plug (AB13X) on the development PC
 
 Setup: the user's guitar → passive guitar adapter → the AB13X USB-C plug → PC USB-C port. Recorded with
@@ -442,3 +502,76 @@ Consequences for the design (to discuss):
 Controlled test not possible for now: the user has no cable from a line/headphone output into the adapter's guitar
 input (2026-12-01). With one: sine sweeps for
 the frequency response and the exact cut-off, a level step for gate/AGC behaviour, and a level ramp for the clip point.
+
+## 2026-12-02: M5a `usbhost` run 4: frames are 3.125x too short; the audio itself is intact
+
+Image `53c022d1…` (`483dd20-dirty`): Frame-ID scheduling + EP0 recovery + raw dump. Guitar: open low E, then
+playing, then muted. OBSERVED:
+
+```text
+SLOT 1; CC ENABLE 1 ADDRESS 1 EVAL 1; DEV8 1 DEV18 1 CFG9 1 CFG 1
+EP0 HALTS RECOVERED 0 (LAST CC 0; RESET EP CC 0, SET DEQ CC 0)
+CAPTURE: 15005 MS, 46872 PACKETS (26 EMPTY), 2248608 SAMPLES; LENGTHS 0..96 (<96: 0, 96: 46846, >96: 0); RAN TO THE END
+CAPTURE: 3124.9 PACKETS/S (EXPECTED 1000), SCHEDULE RESTARTS 0, MISSED-SERVICE TDS 0
+RAW END 768000 SAMPLES, 2000 LINES, SUM 216e2c55      (tools/rawlog.py: 0 gaps, checksum MATCH)
+```
+
+- Explicit Frame IDs changed nothing (3124.9/s, no missed-service TDs), so the controller's own frame is ~320 us.
+- Raw dump (first 16 000 packets ≈ 5.1 s real time, `local/logs/usbhost-4.wav`): **10 750 of 16 000 packets are all
+  zeros**; the AB13X fills only about one IN in three with real samples. Dropping the zero packets leaves continuous
+  audio (mean step across packet boundaries 7.8 vs 7.6 inside packets) with a steady **~79.5 Hz** fundamental from
+  2.5 s on (open low E = 82.4 Hz). INFERENCE: the capture path works end to end; the device rate-locks to the bad
+  SOF timing (≈ 1025 data packets/s ≈ 49.2 kHz), which would explain the pitch ~3.5 % flat.
+- The whole raw dump (≈ 2 MB of text over the USB log) arrived without a lost line.
+
+## 2026-12-02: M5a `usbclk` run 1: ABL leaves the DWC3 reference clock at 60 MHz, the core assumes 19.2 MHz
+
+Image `3249bf93…` (`483dd20-dirty`, `make usbclk`): hands-free, PC plugged in. Stops the USB log, xHCI host up
+without VBUS, measures MFINDEX in three clock setups, restores everything, back to device mode. OBSERVED:
+
+```text
+FOUND: GUCTL 0d00c010 (REFCLKPER 52 NS) GFLADJ 8c80c8a0 GCTL 00112000
+FOUND: MOCK UTMI RCG CMD 00000000 CFG 00000113 (GPLL0 600 MHZ, HID 19 = 60000 KHZ) CBCR 00000001
+V0 AS FOUND: RC 0, 0 MICROFRAMES/S
+V1 UTMI CLK -> XO 19.2 MHZ: RC 0, 0 MICROFRAMES/S; ... UTMI CFG 00000001
+V2 GUCTL/GFLADJ FOR 60 MHZ: RC 0, 0 MICROFRAMES/S; GUCTL 0400c010 GFLADJ 049458a0 UTMI CFG 00000113
+RCG SWITCH RC 0, BACK RC 0; AT END: GUCTL 0d00c010 GFLADJ 8c80c8a0 UTMI CFG 00000113 (ALL AS FOUND)
+```
+
+- **The cause**: GCC_USB30_PRIM_MOCK_UTMI_CLK_SRC (the stock DT's dwc3 `utmi_clk`) runs at **60 MHz** (GPLL0 / 10),
+  but GUCTL.REFCLKPER = 52 ns and GFLADJ (240 MHz decrement 2 x 12 + 1 = 25, REFCLK_LPM_SEL = 1) describe a
+  **19.2 MHz** reference. 60 / 19.2 = **3.125**, exactly the packet-rate error. OBSERVED values; the link between
+  them and the SOF timing is INFERENCE (strong).
+- MFINDEX did not move in any variant with no device on the port (INFERENCE: the DWC3 does not run the frame counter
+  with the port idle), so this run could not measure the fix. The RCG switch and the register writes all read back
+  as intended, and everything was restored. The USB log came back after 653 ms of host mode.
+- Fix chosen: in host mode, run the mock-UTMI clock from XO (19.2 MHz, matching the core's defaults; the downstream
+  dwc3-msm driver sets utmi_clk to 19.2 MHz as far as we know); `xhci_stop` restores ABL's 60 MHz for the device-mode
+  USB log. The capture now also measures MFINDEX against CNTVCT. Image `6587f87d…`.
+
+## 2026-12-02: M5a `usbhost` run 5: **guitar captured from the AB13X at a true 48 kHz** (M5a capture works)
+
+Image `6587f87d…` (`483dd20-dirty`): run 4 + mock-UTMI clock on XO (19.2 MHz) while in host mode, restored in
+`xhci_stop`; MFINDEX measured during the capture. Guitar: open low E, then a note, then muted. OBSERVED:
+
+```text
+FRAME CLOCK: MOCK UTMI CFG 113 -> 1 (RC 0); GUCTL 0d00c010 GFLADJ 8c80c8a0
+CAPTURE: FOUND 1 IFACE 2 ALT 1 EP 83 MPS 208 INTERVAL 1; START RC 0 (SETCFG 1 CFGEP 1 SETIF 1 SETCUR 1 GETCUR 1 RATE READ 48000); FU5 MUTE 0 (CC 1) VOLUME 8191/256 DB (CC 1)
+CAPTURE: 15005 MS, 14997 PACKETS (4 EMPTY), 719664 SAMPLES; LENGTHS 0..96 (<96: 0, 96: 14993, >96: 0); RAN TO THE END
+CAPTURE: MEASURED RATE 47987.048 HZ (AGAINST CNTVCT); COMPLETION CODES: 13 x14997
+CAPTURE: 999.9 PACKETS/S (EXPECTED 1000), SCHEDULE RESTARTS 0, MISSED-SERVICE TDS 0
+CAPTURE: MFINDEX 7999 MICROFRAMES/S (EXPECTED 8000)
+CAPTURE: PEAK 8202 (-13 DBFS), RMS 453 (-38 DBFS), DC -3
+RAW END 719664 SAMPLES, 1875 LINES, SUM d4905518      (tools/rawlog.py: 0 gaps, checksum MATCH)
+RESULT: VBUS STEP OK: SINK DETECTED, VBUS ON 16198 MS, OFF BECAUSE HOST STEP DONE, ABL VALUES RESTORED YES
+```
+
+- **The clock fix works**: 7999 microframes/s, 999.9 packets/s, every packet 96 bytes (48 samples), no error,
+  missed-service or ring events in 15 s. Measured sample rate 47 987 Hz against CNTVCT (the ~0.03 % includes our
+  timestamping at packet completion; the AB13X is an asynchronous source and never sent 47 or 49 samples).
+- Raw audio (`local/logs/usbhost-5.wav`, 14.99 s): open low E at **81.6–82.5 Hz** (82.4 Hz expected) for 4.5 s, then a
+  steady **98 Hz** (G2), then muted strings. Only the first 37 packets (37 ms) are all zeros (start-up); after that
+  the stream is continuous. Levels match the PC recordings of 2026-12-01 (peaks −13 dBFS, mic volume 8191).
+- VBUS was on for 16.2 s in total and everything was restored; the PC log came back.
+- Not yet measured: the round-trip latency budget, longer runs (minutes), and the AB13X clock drift against the
+  ADSP playback clock (needs both running at once).
