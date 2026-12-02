@@ -740,3 +740,27 @@ CAPTURE: ... 50055 PACKETS (200 SKIPPED, 2 ZERO-LENGTH, 0 BAD) ... 0 ERR-FATAL
   (run 4's full-scale input not repeated).
 - Next: LL as the default; smaller periods (2 x 2.5 ms would make the DSP side ~7-8 ms); a soft limiter instead of
   hard clipping.
+
+## 2026-12-02: M5c `passthru` run 6: NAM A2-Full engine live on cpu6 (MMU on) in the passthrough; 2.5 ms periods
+
+Image `7f10364d…`: run 5 + low-latency mode for all parts, soft limiter (linear below -6 dBFS) instead of hard
+clipping, and the TONE3000 A2-Full engine (upstream example capture `weights/a2full.namb`) on cpu6 (Kryo Gold / A76,
+at ABL's 299 MHz): that core alone turns its MMU on (`mmu_build_engine`: image blocks WB for code, 0x1_0000_0000
+GB WB private, 0x1_4000_0000 GB non-cacheable shared rings; `mmu_run_on` switches to a private stack first); cpu0
+and the others stay MMU-off. 48-frame blocks, in/out rings of 4096 samples. Three parts of 20 s. OBSERVED:
+
+```text
+17347 ENGINE CPU6: STATE 2 ERR 0 NAMB 0 (12146 WEIGHTS), PREWARM 58547 US, 65 MS AFTER THE START
+ENGINE (A2-FULL ON CPU6): 20006 BLOCKS OF 48, PER BLOCK MEAN 441 US MAX 457 US (BUDGET 1000 US), 0 CLIPPED, 0 INPUT OVERRUNS
+ENGINE: STOP DONE (JOB RC 0), STATE 3
+PART 1 (CLEAN, 5 MS PERIODS): ... SENT 3960 COMPLETED 3960; DSP PIPELINE 9000..13000 US, MEAN 10916 US
+PART 2 (CLEAN, 2.5 MS PERIODS): ... SENT 8000 COMPLETED 8000; WRITE-DONE GAP 544..4868 US; DSP PIPELINE 7000..9500 US, MEAN 8041 US
+PART 3 (NAM A2-FULL (EXAMPLE CAPTURE), 5 MS PERIODS): ... SENT 4001 COMPLETED 4001; DSP PIPELINE 9000..13000 US, MEAN 12305 US
+CAPTURE: ... 60059 PACKETS (200 SKIPPED, 4 ZERO-LENGTH, 0 BAD) ...; 0 ERR-FATAL; RESULT: PASSTHROUGH RAN 60 S
+```
+
+- **The NAM engine runs live** next to the MMU-off I/O cores: same cycles per sample as the M4 golden test
+  (441 us per 48 frames at 299 MHz = 2,750 cycles/sample, 44 % of one A76), no overruns, clean stop.
+- 2.5 ms periods work: 400 writes/s, no padding after the start; DSP pipeline 8.0 ms vs 10.9 ms at 5 ms periods.
+- NAM part adds the 48-frame block framing (up to 1 ms) + 0.44 ms processing.
+- Every part padded/trimmed only in its first second.

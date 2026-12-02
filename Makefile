@@ -131,6 +131,9 @@ SNS_ETC      = $(sort $(shell find $(SNS_DIR)/etc/sensors -type f 2>/dev/null))
 SNS_LIB      = $(sort $(shell find $(SNS_DIR)/lib/rfsa/adsp -type f 2>/dev/null))
 SNS_SPECS    = $(foreach f,$(SNS_ETC),$(patsubst $(SNS_DIR)/etc/sensors/%,s/%,$(f))=$(f)) \
 	$(foreach f,$(SNS_LIB),$(patsubst $(SNS_DIR)/lib/rfsa/adsp/%,d/%,$(f))=$(f))
+# NAM captures (.namb, A2-Full/A2-Lite): upstream's example as "a2full.namb", the user's own from local/models as "m/X".
+MODELS       = $(sort $(wildcard local/models/*.namb))
+MODEL_SPECS  = a2full.namb=$(ENGINE)/weights/a2full.namb $(foreach f,$(MODELS),m/$(notdir $(f))=$(f))
 
 $(AD)/start.o: boot/start.S
 	@mkdir -p $(dir $@)
@@ -147,11 +150,11 @@ $(AD)/Image: $(AD)/image.elf
 	$(OBJCOPY) -O binary $< $@
 	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
 
-$(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES) $(SNS_ETC) $(SNS_LIB)
+$(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES) $(SNS_ETC) $(SNS_LIB) $(ENGINE)/weights/a2full.namb $(MODELS)
 	@test -f $(ADSP_FW)/adsp.mdt || { echo "error: $(ADSP_FW)/adsp.mdt missing (ADSP firmware, local only)" >&2; exit 1; }
 	@test -d $(SNS_DIR)/etc/sensors || echo "warning: $(SNS_DIR) missing: no sensor files, the ADSP's sensor PD will kill it after ~40 s" >&2
 	@mkdir -p $(dir $@)
-	@$(PYTHON) -I tools/mkpayload.py $@ $(foreach f,$(ADSP_FILES),$(notdir $(f))=$(f)) $(SNS_SPECS) | tail -n 3
+	@$(PYTHON) -I tools/mkpayload.py $@ $(foreach f,$(ADSP_FILES),$(notdir $(f))=$(f)) $(SNS_SPECS) $(MODEL_SPECS) | tail -n 3
 
 $(AD)/boot.img: $(AD)/Image $(AD)/payload.bin
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
@@ -161,7 +164,9 @@ $(AD)/boot.img: $(AD)/Image $(AD)/payload.bin
 # ---- passthru (M5c): audiodiag stages 1-3a + AB13X capture (VBUS, xHCI) -> headphones; same ADSP payload ----
 PT          := $(BUILD)/passthru
 PT_SRC      := $(AD_SRC) platform/xhci.c platform/otg.c
-PT_OBJ      := $(PT)/start.o $(patsubst %.c,$(PT)/%.o,$(PT_SRC))
+# the NAM engine core's code: FP/NEON, A76 tuning (runs on cpu6 only)
+PT_FP_SRC   := apps/audiodiag/engine.c $(ENGINE)/engines/cortex-a76/a2full/nam_a2full.c $(ENGINE)/namb/namb_reader.c
+PT_OBJ      := $(PT)/start.o $(patsubst %.c,$(PT)/%.o,$(PT_SRC)) $(patsubst %.c,$(PT)/%.o,$(PT_FP_SRC))
 PTFLAGS     := -DAUDIODIAG_PASSTHRU=1 -DSPMI_ALLOW_OTG=1
 
 $(PT)/start.o: boot/start.S
@@ -170,7 +175,13 @@ $(PT)/start.o: boot/start.S
 $(patsubst %.c,$(PT)/%.o,$(PT_SRC)): $(PT)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(PTFLAGS) -c $< -o $@
-$(PT)/apps/audiodiag/main.o: apps/audiodiag/passthru.c
+$(PT)/apps/audiodiag/engine.o: apps/audiodiag/engine.c apps/audiodiag/engine.h
+	@mkdir -p $(dir $@)
+	$(CC) $(FPCFLAGS) -Werror -c $< -o $@
+$(filter-out $(PT)/apps/%,$(patsubst %.c,$(PT)/%.o,$(PT_FP_SRC))): $(PT)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FPCFLAGS) -c $< -o $@
+$(PT)/apps/audiodiag/main.o: apps/audiodiag/passthru.c apps/audiodiag/engine.h
 
 $(PT)/image.elf: $(PT_OBJ) boot/link.ld
 	$(CC) $(CFLAGS) $(LDFLAGS) $(PT_OBJ) -o $@

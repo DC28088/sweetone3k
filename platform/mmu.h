@@ -15,3 +15,8 @@ extern volatile uint32_t mmu_secondaries;	/* 1: secondaries turn the MMU on in s
 int mmu_build(uint64_t image_start, uint64_t image_end);	/* primary, MMU off; 0 or negative error */
 void mmu_enable(void);						/* each core, after mmu_build */
 void dcache_inval_range(uint64_t start, uint64_t size);		/* by VA (= PA), to the point of coherency */
+
+/* One-core map for the passthru engine core (see mmu.c): its private WB GB and the shared non-cacheable GB. */
+#define ENG_WB_PA	0x100000000UL
+#define ENG_NC_PA	0x140000000UL
+uint64_t mmu_build_engine(uint64_t image_start, uint64_t image_end);

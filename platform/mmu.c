@@ -71,3 +71,30 @@ void mmu_enable(void)
 	wsr(sctlr_el1, sctlr);
 	isb();
 }
+
+/*
+ * Tables for ONE core that runs with its MMU on while the others keep theirs off (the passthru engine core):
+ * the image's 2 MB blocks Normal WB (code + read-only data; that core must not write there: the image holds the
+ * other cores' uncached DMA buffers and variables), ENG_WB_PA's GB Normal WB (that core's private data and stack)
+ * and ENG_NC_PA's GB Normal non-cacheable (data shared with the MMU-off cores). Nothing else is mapped. Returns
+ * the TTBR0 value, 0 on a bad layout. The values match mmu_run_on() (MAIR 0x44ff00, TCR 0x20080351c).
+ */
+static uint64_t eng_l1[64] __attribute__((aligned(4096)));
+static uint64_t eng_l2[512] __attribute__((aligned(4096)));
+
+uint64_t mmu_build_engine(uint64_t image_start, uint64_t image_end)
+{
+	if (image_start < LOW_GB || image_end > LOW_GB + 0x40000000UL || image_end <= image_start)
+		return 0;
+	for (unsigned i = 0; i < 512; i++)
+		eng_l2[i] = 0;
+	for (unsigned i = 0; i < 64; i++)
+		eng_l1[i] = 0;
+	for (uint64_t b = (image_start - LOW_GB) >> 21; b <= (image_end - 1 - LOW_GB) >> 21; b++)
+		eng_l2[b] = (LOW_GB + (b << 21)) | D_BLOCK | AF | SH_INNER | ATTR(ATTR_WB) | UXN;
+	eng_l1[2] = (uint64_t)eng_l2 | D_TABLE;
+	eng_l1[ENG_WB_PA >> 30] = ENG_WB_PA | D_BLOCK | AF | SH_INNER | ATTR(ATTR_WB) | PXN | UXN;
+	eng_l1[ENG_NC_PA >> 30] = ENG_NC_PA | D_BLOCK | AF | (2UL << 8) | ATTR(ATTR_NC) | PXN | UXN;
+	dsb();
+	return (uint64_t)eng_l1;
+}

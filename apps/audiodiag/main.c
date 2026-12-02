@@ -389,6 +389,9 @@ static int stage3a(void)
 
 static int probe_reads(unsigned core, const uint64_t *addr, unsigned n, uint32_t *val, unsigned timeout_ms);
 static int run_on_core(unsigned core, int (*fn)(void *), void *arg, unsigned timeout_ms, int *ret);
+static int job_post(unsigned core, int (*fn)(void *), void *arg);	/* start fn(arg) there, do not wait */
+static int job_finished(unsigned core, int *ret);			/* 1 once the posted job returned */
+static const uint8_t *g_payload;
 
 /* apps-SMMU work runs on cpu1 (cpu0's reads of 0x15000000 hung in runs 1 and 2; cpu1's answered in run 2) */
 #define SMMU_CORE	1
@@ -706,6 +709,7 @@ void main(uint64_t dtb)
 	if (nf < 0)
 		fail("PAYLOAD", nf);
 	sfs_init(pl);
+	g_payload = pl;
 	struct payload_file mdt;
 	if (payload_find(pl, "adsp.mdt", &mdt))
 		fail("ADSP.MDT NOT IN PAYLOAD", 0);
@@ -954,6 +958,29 @@ static int run_on_core(unsigned core, int (*fn)(void *), void *arg, unsigned tim
 	}
 	*ret = c->ret;
 	return 0;
+}
+
+__attribute__((unused)) static int job_post(unsigned core, int (*fn)(void *), void *arg)
+{
+	volatile struct core_job *c = &jobs[core & 7];
+	if (!probe[core & 7].started || c->seq != c->done_seq)
+		return -1;
+	c->fn = fn;
+	c->arg = arg;
+	dsb();
+	c->seq = c->seq + 1;
+	dsb();
+	__asm__ volatile("sev");
+	return 0;
+}
+
+__attribute__((unused)) static int job_finished(unsigned core, int *ret)
+{
+	volatile struct core_job *c = &jobs[core & 7];
+	if (c->done_seq != c->seq)
+		return 0;
+	*ret = c->ret;
+	return 1;
 }
 
 /* Returns the number of reads that completed (n = all); -1 if the core did not start. */

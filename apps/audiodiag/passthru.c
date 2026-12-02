@@ -12,13 +12,15 @@
 #include "../../platform/xhci.h"
 #include "../../platform/otg.h"
 #include "../../platform/spmi.h"
+#include "../../platform/mmu.h"
+#include "engine.h"
 
-#define PT_PARTS	2		/* A/B in one run: legacy, then low-latency mode */
-#define PT_PART_MS	25000
+#define PT_PARTS	3		/* in one run: clean 5 ms, clean 2.5 ms, NAM (all low-latency mode) */
+#define PT_PART_MS	20000
 #define PT_MS		(PT_PARTS * PT_PART_MS)
 #define PT_VBUS_MAX	(PT_MS + 25000)	/* VBUS time limit (enumeration + passthrough + teardowns) */
 #define PT_DIGITAL_DB	0		/* WCD RX digital volume (run 2 at -10 dB: "faint") */
-#define PT_GAIN		2		/* + 6 dB in software, saturating */
+#define PT_KNEE		16384		/* soft limiter: linear below -6 dBFS, approaching full scale above */
 #define PT_SLACK	144		/* FIFO margin kept after each write (3 ms) against loop/DSP jitter */
 /* at a write: more than period + slack + 2 ms waiting is trimmed to period + slack; the first writes fill every
  * queue slot at once, so the prefill is inflight x period + slack */
@@ -41,11 +43,21 @@ static struct {
 	uint64_t t_first_pkt, t_first_write, t_end;
 } pt;
 
-/* the parts: ASM/ADM performance mode, frames per WRITE, writes queued at the ADSP */
-static const struct { const char *name; unsigned perf, frames, inflight; } parts[PT_PARTS] = {
-	{ "LEGACY MODE, 10 MS PERIODS, 2 QUEUED", 0, 480, 2 },
-	{ "LOW-LATENCY MODE, 5 MS PERIODS, 2 QUEUED", 1, 240, 2 },
+/* the parts: ASM/ADM performance mode, frames per WRITE, writes queued at the ADSP, through the NAM engine,
+ * output gain (Q8, 256 = 1.0) before the soft limiter */
+static const struct { const char *name; unsigned perf, frames, inflight, nam, gain_q8; } parts[PT_PARTS] = {
+	{ "CLEAN, 5 MS PERIODS", 1, 240, 2, 0, 512 },
+	{ "CLEAN, 2.5 MS PERIODS", 1, 120, 2, 0, 512 },
+	{ "NAM A2-FULL (EXAMPLE CAPTURE), 5 MS PERIODS", 1, 240, 2, 1, 512 },
 };
+
+/* ---- the engine core (cpu6) ---- */
+#define ENG_CORE	6
+#define EXC ((struct eng_ex *)ENG_NC_PA)
+extern char _head[], _end[];
+static int eng_rc = -99, route_engine;
+static uint32_t eng_in_head, eng_out_tail;
+static uint64_t eng_ttbr;
 static unsigned cur_part, cur_frames;
 static uint64_t part_t0;
 
@@ -93,13 +105,36 @@ static void cap_packet(const uint8_t *p, unsigned len, unsigned cc)
 		uint16_t a = (uint16_t)(v < 0 ? -(int32_t)v : v);
 		if (a > s->peak_in)
 			s->peak_in = a;
+		pt.samples_in++;
+		if (route_engine) {
+			EXC->in[eng_in_head++ & (ENG_RING - 1)] = v;
+			continue;
+		}
 		if (fifo_level() >= FIFO_N) {
 			pt.overflow++;
 			continue;
 		}
 		fifo[f_head++ & (FIFO_N - 1)] = v;
-		pt.samples_in++;
 	}
+	if (route_engine) {
+		dsb();
+		EXC->in_head = eng_in_head;
+	}
+}
+
+/* engine output -> FIFO (cpu0, every loop pass while routed) */
+static void eng_pull(void)
+{
+	uint32_t oh = EXC->out_head;
+	dsb();
+	while (eng_out_tail != oh) {
+		int16_t v = EXC->out[eng_out_tail++ & (ENG_RING - 1)];
+		if (fifo_level() >= FIFO_N)
+			pt.overflow++;
+		else
+			fifo[f_head++ & (FIFO_N - 1)] = v;
+	}
+	EXC->out_tail = eng_out_tail;
 }
 
 /* one period (cur_frames stereo frames) from the FIFO into a PCM slot */
@@ -123,11 +158,14 @@ static void fill_slot(unsigned slot)
 			v = last = fifo[f_tail++ & (FIFO_N - 1)];
 		else
 			v = last, pad++;
-		v *= PT_GAIN;
-		if (v > 32767)
-			v = 32767, q->clipped++;
-		else if (v < -32768)
-			v = -32768, q->clipped++;
+		v = v * (int32_t)parts[cur_part].gain_q8 / 256;
+		int32_t a = v < 0 ? -v : v;
+		if (a > PT_KNEE) {			/* soft limiter: knee + d * R / (d + R) never reaches R */
+			int32_t d = a - PT_KNEE, r = 32767 - PT_KNEE;
+			a = PT_KNEE + (int32_t)((int64_t)d * r / (d + r));
+			v = v < 0 ? -a : a;
+			q->clipped++;			/* counts limited samples */
+		}
 		if (fade_n < PT_FADE)
 			v = v * (int32_t)fade_n / PT_FADE;
 		fade_n++;
@@ -254,6 +292,51 @@ static int adsp_fatal(void)
 	return 0;
 }
 
+/* Copy the capture to the engine's private region, build its one-core map, start cpu6 and post engine_job;
+ * returns 0 once the engine reports READY (weights loaded and prewarmed). */
+static int eng_start(const char *namb_name)
+{
+	struct payload_file f;
+	if (!g_payload || payload_find(g_payload, namb_name, &f))
+		return -1;
+	if (f.size > ENG_NAMB_MAX)
+		return -2;
+	memcpy((void *)(ENG_WB_PA + ENG_NAMB_OFF), f.data, (size_t)f.size);
+	memset((void *)EXC, 0, sizeof(*EXC));
+	EXC->namb_len = (uint32_t)f.size;
+	EXC->in_gain_q16 = 65536;			/* model input: the AB13X level as captured */
+	EXC->out_gain_q16 = 32768;			/* model output x 0.5 (headroom; x2 again before the limiter) */
+	dsb();
+	eng_ttbr = mmu_build_engine((uint64_t)(uintptr_t)_head, (uint64_t)(uintptr_t)_end);
+	if (!eng_ttbr)
+		return -3;
+	uint32_t dummy;
+	if (probe_reads(ENG_CORE, 0, 0, &dummy, 300) < 0)
+		return -4;
+	if (job_post(ENG_CORE, engine_job, (void *)(uintptr_t)eng_ttbr))
+		return -5;
+	uint64_t t = ticks();
+	while (ms_since(t) < 3000 && EXC->state != ENG_READY && EXC->state != ENG_FAILED)
+		edge_poll(5);
+	kprintf("%5lu ENGINE CPU%u: STATE %u ERR %u NAMB %u (%u WEIGHTS), PREWARM %lu US, %lu MS AFTER THE START\n", edge_ms(),
+		ENG_CORE, EXC->state, EXC->err, EXC->namb_status, EXC->weight_count,
+		(unsigned long)((uint64_t)EXC->prewarm_ticks * 1000000 / tick_hz()), ms_since(t));
+	return EXC->state == ENG_READY ? 0 : -6;
+}
+
+static void eng_stop(void)
+{
+	if (eng_rc == -99)
+		return;
+	EXC->stop = 1;
+	dsb();
+	int r = -9;
+	uint64_t t = ticks();
+	while (ms_since(t) < 1000 && !job_finished(ENG_CORE, &r))
+		;
+	kprintf("ENGINE: STOP %s (JOB RC %d), STATE %u\n", job_finished(ENG_CORE, &r) ? "DONE" : "NO ANSWER", r, EXC->state);
+}
+
 /* One part: open the ASM/ADM stream in the part's mode, stream for ms, drain and tear down. Returns NULL when it
  * ran its time, else why it stopped. Nothing is printed while streaming (a console line costs 6-14 ms, run 3). */
 static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
@@ -269,6 +352,16 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 	pcm_active = 1;
 	f_tail = f_head;				/* start from fresh samples */
 	pt.started = 0, fade_n = 0;
+	if (parts[k].nam && eng_rc == 0) {		/* resume the rings where the engine stands */
+		eng_in_head = EXC->in_tail;
+		EXC->in_head = eng_in_head;
+		eng_out_tail = EXC->out_head;
+		EXC->out_tail = eng_out_tail;
+		dsb();
+		route_engine = 1;
+	} else if (parts[k].nam) {
+		return "NO ENGINE";
+	}
 	q->gap_min_us = 0xffffffffu;
 	uint64_t t0 = ticks(), t_otg = t0, t_adsp = t0, t_sec = t0, t_st = t0, t_loop = t0, t_last_done = 0, t_first = 0;
 	part_t0 = t0;
@@ -282,6 +375,8 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 			sec[nsec].loop_max_ms = (uint16_t)lm;
 		t_loop = t_now;
 		xhci_audio_poll(cap_packet);
+		if (route_engine)
+			eng_pull();
 		edge_poll(0);
 		if (pcm.completed != done_seen) {
 			uint64_t now = ticks();
@@ -354,6 +449,7 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 		}
 	}
 	q->streamed_ms = t_first ? (uint32_t)ms_since(t_first) : 0;
+	route_engine = 0;
 	/* drain the queued writes, then the ordered teardown (pause, close, ADM close, unmap) */
 	sweet_pcm_stop(&pcm);
 	uint64_t t = ticks();
@@ -385,6 +481,8 @@ static int stage3p(void)
 		return 1;
 	for (unsigned i = 0; i < SWEET_PCM_SLOTS; i++)
 		memset(pcm_mem + i * SWEET_PCM_STRIDE, 0, SWEET_PCM_STRIDE);
+	eng_rc = eng_start("a2full.namb");
+	kprintf("%5lu ENGINE: START %d\n", edge_ms(), eng_rc);
 	int u = out_up(PT_DIGITAL_DB);
 	kprintf("%5lu OUTPUT: %d (0 = HEADPHONE PATH UP, PCM BUFFER MAPPED)\n", edge_ms(), u);
 	if (u)
@@ -459,6 +557,7 @@ static int stage3p(void)
 	fsr = out_fault();
 host_off:
 	xhci_stop();
+	eng_stop();
 vbus_off:
 	otg_off(&og, why_end);
 	otg_end(&og);
@@ -485,15 +584,26 @@ out_off:
 	kprintf("CAPTURE: RATE READ %u, FU5 MUTE %u VOLUME %d; %u PACKETS (%u SKIPPED, %u ZERO-LENGTH, %u BAD), %u SAMPLES IN, "
 		"%u FIFO OVERFLOW\n", au.rate_read, au.mute, au.vol, pt.pkts, pt.skipped, pt.zero_len, pt.cc_bad,
 		pt.samples_in, pt.overflow);
-	kprintf("OUT: GAIN CODEC %d DB + SOFTWARE X%d; FIFO SLACK %u SAMPLES; SMMU FSR %x; FIRST WRITE %lu MS AFTER THE FIRST "
-		"PACKET\n", PT_DIGITAL_DB, PT_GAIN, PT_SLACK, fsr,
+	if (eng_rc == 0) {
+		uint64_t hz = tick_hz();
+		volatile struct eng_ex *e = EXC;
+		uint32_t blocks = e->blocks, mx = e->blk_max_ticks, clip = e->clipped, ovr = e->in_overrun;
+		uint64_t sum = e->blk_sum_ticks;
+		kprintf("ENGINE (A2-FULL ON CPU%u): %u BLOCKS OF %u, PER BLOCK MEAN %lu US MAX %lu US (BUDGET %u US), "
+			"%u CLIPPED, %u INPUT OVERRUNS\n", ENG_CORE, blocks, ENG_BLOCK,
+			blocks ? (unsigned long)(sum * 1000000 / hz / blocks) : 0ul, (unsigned long)((uint64_t)mx * 1000000 / hz),
+			ENG_BLOCK * 1000 / 48, clip, ovr);
+	}
+	kprintf("OUT: GAIN CODEC %d DB, SOFT LIMITER ABOVE %u; FIFO SLACK %u SAMPLES; SMMU FSR %x; FIRST WRITE %lu MS AFTER "
+		"THE FIRST PACKET\n", PT_DIGITAL_DB, PT_KNEE, PT_SLACK, fsr,
 		pt.t_first_write ? (unsigned long)((pt.t_first_write - pt.t_first_pkt) * 1000 / tick_hz()) : 0ul);
 	for (unsigned k = 0; k < PT_PARTS; k++) {
 		struct part_stats *q = &ps[k];
 		kprintf("PART %u (%s): END %s; PCM %s FAILED %u STATUS %x SENT %u COMPLETED %u%s; %u MS STREAMED\n", k + 1,
 			parts[k].name, q->why ? q->why : "NOT RUN", q->done ? "DONE" : "NOT DONE", q->failed, q->status, q->sent,
 			q->completed, q->adm_default ? " (DEFAULT TOPO)" : "", q->streamed_ms);
-		kprintf("PART %u: %u WRITES, %u PADDED, %u TRIMMED, %u CLIPPED; WRITE-DONE GAP %u..%u US\n", k + 1, q->writes,
+		kprintf("PART %u: GAIN X%u/256, %u WRITES, %u PADDED, %u TRIMMED, %u LIMITED; WRITE-DONE GAP %u..%u US\n", k + 1,
+			parts[k].gain_q8, q->writes,
 			q->pad, q->trim, q->clipped, q->gap_min_us == 0xffffffffu ? 0 : q->gap_min_us, q->gap_max_us);
 		kprintf("PART %u: DSP PIPELINE (WRITTEN - SESSION TIME) %d..%d US, MEAN %d US OVER %u READINGS (%u REFUSED); "
 			"FIRST ERROR %x; LAST SESSION %lu US OF %u WRITTEN\n", k + 1, q->lat_min_us, q->lat_max_us,
