@@ -336,6 +336,51 @@ RESULT: TONE PLAYED THROUGH THE HEADPHONE PATH: 300/300 BUFFERS, NO DSP OR SMMU 
   - The phone returned to fastboot by the USB command after every run 3-5 (no manual reset needed).
 - Run 6: same image, same result (300/300, FSR 0x400, 6 of 6 steps): repeatable.
 
+## 2026-12-02: M5a `usbdiag` dry run (read-only Type-C status), runs 1-2
+
+New target `apps/usbdiag` (`make usbdiag`): reads only (PMIC SID 0: DCDC 0x1100, USBIN 0x1300, TYPEC 0x1500 and
+DWC3 DSTS), no register writes, no VBUS. It asks the user on screen to unplug the PC, plug the AB13X in and out,
+and plug the PC back in, and prints every status change.
+
+Configuration as left by ABL (OBSERVED, both runs):
+
+| Register | Value | Meaning (smb5-reg.h) |
+| --- | --- | --- |
+| TYPE_C_MODE_CFG 0x1544 | 0x02 | **sink only** (EN_SNK_ONLY); no try.src/try.snk |
+| DCDC_OTG_CFG 0x1153 | 0x22 | bit 1 OTG_EN_SRC_CFG = 1: OTG enable under **Type-C hardware control** (Linux clears it: software control) |
+| DCDC_OTG_CURRENT_LIMIT_CFG 0x1152 | 0x02 | OTG current limit code 2 (value in mA not decoded yet) |
+| OTG_FAULT_CONDITION_CFG 0x1156 | 0x3f | |
+| TYPE_C_CFG 0x1358 | 0xc0 | |
+| VCONN / CCOUT control | 0x00 / 0x00 | VCONN off |
+| TYPEC_U_USB_CFG 0x1570 | 0x00 | |
+
+Baseline with the PC attached: USBIN_RT 0x10 (VBUS present), MISC_STS 0x2b (CC attached on CC2, sink/UFP),
+SNK_STS 0x08 (Rp default = standard USB current), SRC_STS 0, OTG_CMD 0, PATH 0x95.
+
+- Run 1 (`a16c8d68…`): unplug seen (VBUS gone, about 90 s in), AB13X phase run, PC back. **The USB log lost
+  datagrams around the unplug** (lines cut in half, the "VBUS GONE" line and all Phase C changes missing). Causes in
+  `platform/usbnet.c`: (1) the log position advanced when a datagram was queued, so one in flight at the unplug was
+  lost; (2) `host_seen` was only cleared on a disconnect event, which never came (VBUS override), so after the
+  replug the phone sent before the PC's interface was up. Fixed: rewind to the last datagram the PC took on every
+  USB reset, and wait for the PC's probe again. usbdiag also keeps a RAM table of all changes and prints it after the
+  PC is back.
+- Run 2 (`43834a60…`): the PC cable was not unplugged within the 120 s window (the user had not seen the prompt
+  yet): baseline only, identical to run 1. Phase B now waits 300 s.
+- Run 3 (`ee09d0ee…`, 2026-12-02 16:07): **complete**, full history received (12 changes, the RAM table and the live log
+  agree; the usbnet fix works). OBSERVED:
+  - Unplug (9.86 s): USBIN_RT 0x10 -> 0x26 (plugin bit gone; UV/VASHDN bits set), APSD 0, CC open (MISC_STS 0x02),
+    SM_STS 0x23 -> 0x01, TYPEC_RT 0x40 -> 0, PATH 0x95 -> 0x02, DCDC_RT 0xa0 -> 0. DWC3 link state went to 3 (U3,
+    suspend), no disconnect event: as expected with the VBUS override.
+  - **AB13X plugged in and out (Phase C, 40 s): no change in any Type-C register.** Expected for sink-only: both
+    ends present Rd, nobody toggles to Rp, so there is nothing to detect. (INFERENCE that the user plugged it in
+    as asked; the log cannot show it.)
+  - Replug (62.2 s): SM_STS 0x02, then VBUS (0x10) 30 ms later, CC attached on **CC1** this time (cable flipped;
+    MISC_STS 0x29), SNK_STS 0x08 (Rp default), APSD done 0.9 s later; USB log back at 63.15 s.
+- PM6150 uses the PM8150B parameter table in qpnp-smb5.c: OTG current limit = 500 mA + 500 mA x code, so ABL's
+  0x02 = **1.5 A**.
+- Consequence for host mode (INFERENCE): the port must be switched from sink-only to source (or DRP), OTG enable
+  to software control, and then the OTG boost enabled by our code. Not done yet: needs the user's review.
+
 ## 2026-12-01: guitar plug (AB13X) on the development PC
 
 Setup: the user's guitar → passive guitar adapter → the AB13X USB-C plug → PC USB-C port. Recorded with

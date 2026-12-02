@@ -80,7 +80,8 @@ static struct {
 	uint8_t resource[6];
 	uint8_t host_mac[6];
 	uint16_t ip_id;
-	uint64_t log_sent;
+	uint64_t log_sent, log_acked;	/* log_sent: queued up to here; log_acked: the PC took it up to here */
+	int tx_is_log;
 	struct usbnet_stats st;
 } u;
 
@@ -198,6 +199,9 @@ static void reset_data(void)
 	u.configured = 0;
 	u.data_alt = 0;
 	u.tx_busy = 0;
+	/* a log datagram still in flight at a reset (PC unplugged and replugged) was lost: send it again */
+	u.log_sent = u.log_acked;
+	u.tx_is_log = 0;
 	const unsigned eps[3] = { EP_RX, EP_TX, EP_INT };
 	for (unsigned i = 0; i < 3; i++) {
 		unsigned ep = eps[i];
@@ -426,6 +430,7 @@ static void log_pump(void)
 	memcpy(ud + 8, chunk, n);
 	u.st.log_bytes += n;
 	send_frame(14 + tot);
+	u.tx_is_log = 1;
 }
 
 /* ---- events ---- */
@@ -437,6 +442,7 @@ static void event(uint32_t ev)
 		uint32_t type = (ev >> 8) & 0xf;
 		if (type == 1) {		/* USB reset */
 			reset_data();
+			u.host_seen = 0;	/* wait for the PC's probe again: its interface is not up yet after a replug */
 			dwr(DCFG, drd(DCFG) & ~(0x7fu << 3));
 			u.st.resets++;
 		} else if (type == 2) {		/* connect done */
@@ -460,6 +466,9 @@ static void event(uint32_t ev)
 	if (ep == EP_TX && type == 1) {
 		u.resource[EP_TX] = 0;
 		u.tx_busy = 0;
+		if (u.tx_is_log)
+			u.log_acked = u.log_sent;
+		u.tx_is_log = 0;
 		return;
 	}
 	if (ep == EP_INT && type == 1)

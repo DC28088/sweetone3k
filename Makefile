@@ -31,9 +31,10 @@ CHECK_RELOCS = bad=$$($(READELF) -rW $@ | grep -E '^[0-9a-f]+ ' | grep -v R_AARC
 PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c platform/usbnet.c platform/spmi.c
 BOOTDIAG_SRC := apps/bootdiag/main.c $(PLATFORM_SRC)
 
-.PHONY: all bootdiag enginetest audiodiag clean
+.PHONY: all bootdiag enginetest audiodiag usbdiag clean
 all: bootdiag enginetest
 audiodiag: $(BUILD)/audiodiag/boot.img
+usbdiag: $(BUILD)/usbdiag/boot.img
 bootdiag: $(BUILD)/bootdiag/boot.img
 enginetest: $(BUILD)/enginetest/boot.img
 
@@ -160,3 +161,29 @@ test-host:
 	gcc -std=c99 -O1 -Wall -Wextra -Werror -Iaudio -o $(BUILD)/host/test_sweet_pcm \
 		tests/test_sweet_pcm.c audio/sweet_pcm.c audio/sweet_apr.c
 	$(BUILD)/host/test_sweet_pcm
+
+# ---- usbdiag (M5a): Type-C / USB host bring-up; step 1 is a read-only dry run ----
+UD      := $(BUILD)/usbdiag
+UD_SRC  := apps/usbdiag/main.c $(PLATFORM_SRC)
+UD_OBJ  := $(UD)/start.o $(patsubst %.c,$(UD)/%.o,$(UD_SRC))
+
+$(UD)/start.o: boot/start.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(UD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(UD)/image.elf: $(UD_OBJ) boot/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) $(UD_OBJ) -o $@
+	@$(CHECK_RELOCS)
+
+$(UD)/Image: $(UD)/image.elf
+	$(OBJCOPY) -O binary $< $@
+	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
+
+$(UD)/boot.img: $(UD)/Image $(BUILD)/ramdisk-empty.gz
+	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
+	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
+	sha256sum $@ | tee $@.sha256
