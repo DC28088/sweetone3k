@@ -174,6 +174,7 @@ static unsigned apr_rx_count;
 
 static struct sweet_pcm pcm;
 static int pcm_active;
+static int (*apr_hook)(const struct sweet_apr_msg *m);	/* passthru: session-time replies (never printed) */
 
 /* One outstanding synchronous APR command (stage 3). */
 static struct {
@@ -193,6 +194,8 @@ static void apr_rx(const uint8_t *p, size_t n)
 		return;
 	}
 	uint32_t op = 0, st = 0;
+	if (apr_hook && apr_hook(&m))
+		return;
 	if (pcm_active) {
 		int r = sweet_pcm_receive(&pcm, p, n);
 		if (r < 0)

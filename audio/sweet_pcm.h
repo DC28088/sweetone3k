@@ -19,6 +19,8 @@ struct sweet_pcm {
     uint64_t dsp, deadline;
     unsigned busy,adm_default;
     unsigned max_inflight; /* writes queued at the DSP at once (latency); SWEET_PCM_SLOTS by default */
+    unsigned perf;         /* 0 legacy, 1 low latency (ASM 0x10000000 + ADM 0x2000, as q6asm/q6adm LOW_LATENCY_PCM_MODE) */
+    uint32_t period;       /* bytes per WRITE (<= SWEET_PCM_STRIDE); SWEET_PCM_PERIOD by default */
     uint32_t write_token[SWEET_PCM_SLOTS];
     uint16_t port, port_index;  /* AFE port the COPP opens on, and its q6afe index (ADM open token) */
 };

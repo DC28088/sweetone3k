@@ -78,6 +78,20 @@ static const char *std_name[] = { "fopen", "freopen", "fflush", "fclose", "fread
 
 static uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 
+/* The MMU is off: all RAM is Device memory, so byte-wise copies cost ~50-100 ns per byte. 64 KB per reverse call
+ * stalled the audio loop for tens of ms (passthru run 2); copy 8 bytes at a time where both sides allow it. */
+static void dcopy(void *d, const void *s, uint32_t n)
+{
+	uint8_t *dp = d;
+	const uint8_t *sp = s;
+	if (!(((uintptr_t)dp | (uintptr_t)sp) & 7)) {
+		for (; n >= 8; n -= 8, dp += 8, sp += 8)
+			*(volatile uint64_t *)dp = *(const volatile uint64_t *)sp;
+	}
+	while (n--)
+		*dp++ = *sp++;
+}
+
 /* ---- forward invoke: metadata + copies of all buffers in the session's half of the DMA buffer ---- */
 static int invoke(struct sess *s, uint32_t handle, uint32_t sc, struct rarg *a)
 {
@@ -101,9 +115,7 @@ static int invoke(struct sess *s, uint32_t handle, uint32_t sc, struct rarg *a)
 			pp[0] = pv & ~0xfffull;
 			pp[1] = (((pv + len - 1) >> 12) - (pv >> 12) + 1) << 12;
 			if (i < SC_IN(sc))
-				memcpy(s->cpu + off, a[i].p, a[i].len);
-			else
-				memset(s->cpu + off, 0, a[i].len);
+				dcopy(s->cpu + off, a[i].p, a[i].len);	/* out buffers: the DSP fills them, no zeroing */
 			s->out_off[i] = off;
 			off += a[i].len;
 		}
@@ -111,7 +123,7 @@ static int invoke(struct sess *s, uint32_t handle, uint32_t sc, struct rarg *a)
 		memcpy(rpra + 16 * i, r, 16);
 		memcpy(pages + 16 * i, pp, 16);
 	}
-	memcpy(s->cpu, meta, metalen);
+	dcopy(s->cpu, meta, metalen);
 #ifdef __aarch64__
 	__asm__ volatile("dsb sy" ::: "memory");	/* buffer complete before the DSP is told */
 #endif
@@ -132,9 +144,15 @@ static int invoke(struct sess *s, uint32_t handle, uint32_t sc, struct rarg *a)
 
 static void fetch_outs(struct sess *s)
 {
-	for (uint32_t i = SC_IN(s->cur_sc); i < SC_IN(s->cur_sc) + SC_OUT(s->cur_sc); i++)
-		if (s->cur[i].len)
-			memcpy(s->cur[i].p, s->cpu + s->out_off[i], s->cur[i].len);
+	uint32_t first = SC_IN(s->cur_sc), end = first + SC_OUT(s->cur_sc);
+	for (uint32_t i = first; i < end; i++) {
+		uint32_t len = s->cur[i].len;
+		/* next2: of the 64 KB in-buffer only the bytes the DSP packed (n2_out[3], fetched just before) */
+		if (s->state == 5 && s->cur[i].p == s->n2_bufs && s->n2_out[3] < len)
+			len = s->n2_out[3];
+		if (len)
+			dcopy(s->cur[i].p, s->cpu + s->out_off[i], len);
+	}
 }
 
 /* ---- apps_std ---- */
@@ -504,7 +522,8 @@ static void serve(struct sess *s)
 			r = AEE_EBADPARM;
 			break;
 		}
-		memset(s->obuf + w, 0, l);
+		if (l <= 512)		/* small result structs zeroed; data buffers are written by the call */
+			memset(s->obuf + w, 0, l);
 		a[nin + i].p = s->obuf + w;
 		a[nin + i].len = l;
 		w += l;

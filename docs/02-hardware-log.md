@@ -637,3 +637,106 @@ RESULT: TONE PLAYED THROUGH THE HEADPHONE PATH: 300/300 BUFFERS, NO DSP OR SMMU 
   and lowi_lp.conf (not in the vendor set; also absent in ios-sweet's pull).
 - Both apps-SMMU banks coexist (1b23 on CB 4, 1b21 on CB 5); the tone is unchanged.
 - The registry is rebuilt on every boot (RAM persist); ~1.4 k reverse calls, cheap.
+
+## 2026-12-02: M5c `passthru` run 2: full 60 s, ADSP survives; first 29 s starved by slow FastRPC serving
+
+Image `d31f439e…` (`0bf0d32` + run-1 settings: -10 dB codec, 3 periods queued, FIFO trimmed only above 60 ms).
+USER: "I could hear faint sound of the guitar.. very slightly delayed tho..". OBSERVED:
+
+```text
+PT  1 S: FIFO 0..1440 IN-PEAK 495 WRITES 33 DONE 33 PAD 480 TRIM 2016     (seconds 0-28: 30-36 writes/s, ~350 packets/s)
+PT 30 S: FIFO 1008..1488 IN-PEAK 4641 WRITES 100 DONE 100 PAD 0 TRIM 0   (seconds 29-59: clean)
+PASSTHROUGH: RC 0, END BECAUSE TIME; ... OTG: VBUS ON 61046 MS, OFF BECAUSE TIME, RESTORED YES
+CAPTURE: ... 41072 PACKETS (200 SKIPPED, 3 ZERO-LENGTH, 324 BAD), 1961856 SAMPLES IN, 0 FIFO OVERFLOW
+PCM: DONE FAILED 0 STATUS 0 SENT 4021 COMPLETED 4021 ...; OUT: ... 9312 PADDED, 38304 TRIMMED; 59605 MS STREAMED
+RPC: ... SENSORS SERVING 1364 (registry rebuilt at ~68 s); 0 ERR-FATAL
+```
+
+- **Sensors fix holds under load**: 60 s of passthrough, no ADSP fatal, teardown complete, VBUS restored.
+- **Seconds 0-28 broken**: the main loop ran only ~11 times/s (352 packets/s = 11 x 32 queued TDs, 324 capture
+  events lost), so only ~33 periods/s reached the ADSP (the rest padded/trimmed: choppy). It ended exactly when the
+  sensors registry rebuild finished. Cause: every reverse FastRPC call zeroed and copied the whole 64 KB next2
+  buffer byte by byte on Device memory (MMU off), tens of ms per call.
+- Seconds 29-59: 100 periods/s, no padding, but the FIFO settled at 1008-1488 samples (21-31 ms) on top of 3 queued
+  periods: the run-1 trim threshold (60 ms) never cut it back after the start-up transient.
+- Next image `c30b2736…`: FastRPC copies only the bytes the DSP packed, 8 bytes at a time, no zeroing of out
+  buffers; codec 0 dB + software x2 (saturating); 2 periods queued; FIFO held at one period + at most 4 ms at each
+  write; per-second lost-capture and slowest-loop counters.
+
+## 2026-12-02: M5c `passthru` run 3: clean 60 s (no lost packets, 100 periods/s); delay now the main complaint
+
+Image `c30b2736…`: run 2 + FastRPC copies fixed, 0 dB codec + x2 software gain, 2 periods queued, FIFO held at one
+period + 4 ms. USER: "the audio got slightly louder, the delay is much more obvious now". OBSERVED:
+
+```text
+CAPTURE: ... 60026 PACKETS (200 SKIPPED, 2 ZERO-LENGTH, 0 BAD), 2871648 SAMPLES IN, 0 FIFO OVERFLOW
+PCM: DONE FAILED 0 STATUS 0 SENT 5983 COMPLETED 5983 ...
+OUT: GAIN CODEC 0 DB + SOFTWARE X2, 0 CLIPPED SAMPLES; FIFO SLACK 192 SAMPLES
+OUT: 5983 WRITES (2 QUEUED AT MOST), 2871840 SAMPLES, 3936 PADDED, 2304 TRIMMED; WRITE-DONE GAP 1130..14508 US
+P  1     0   480   645 1000 100 100    0    0  12   0   6     (every second: 1000 packets, 100 writes, FIFO 0..480)
+P 10     0   480  2036 1000 100 100  384  384  10   0  14     (s 10/20/30/40/50: the 10 s RPC status line, 14 ms)
+P 17     0   480  4012 1000 100 100   48   48  14   0   8     (a few 48-sample pads: zero FIFO slack)
+RESULT: PASSTHROUGH RAN 60 S: GUITAR -> HEADPHONES, NO DSP FAULT
+```
+
+- The FastRPC fix works: the registry rebuild no longer disturbs audio (0 lost packets, 100 periods every second).
+- Our own buffering is now at most ~10 ms FIFO + 2 x 10 ms queued; the delay the USER hears is mostly elsewhere
+  (INFERENCE: the ADSP's legacy ASM -> COPP -> AFE pipeline; louder output also makes the delay against the
+  acoustic string sound more noticeable).
+- Remaining glitches: the console lines while streaming (6-14 ms each) and zero FIFO slack (the start-up filled
+  both queue slots from a one-period prefill).
+- Next image `8934a91e…`: nothing printed while streaming; prefill = queue x period + 3 ms; ASM GET_SESSIONTIME
+  every 250 ms (written - rendered = DSP pipeline); and an A/B in one run: 25 s legacy mode with 10 ms periods,
+  then the stream reopened in low-latency mode (ASM 0x10000000, ADM 0x2000, as q6asm/q6adm LOW_LATENCY_PCM_MODE)
+  with 5 ms periods.
+
+## 2026-12-02: M5c `passthru` run 4: A/B legacy vs low-latency mode, both clean; session time refused
+
+Image `8934a91e…`: run 3 + nothing printed while streaming, prefill = queue x period + 3 ms, two parts of 25 s:
+(1) legacy ASM/ADM, 10 ms periods, 2 queued; (2) low-latency mode (ASM open mode_flags 0x10000000, ADM open flags
+0x2000, as q6asm/q6adm LOW_LATENCY_PCM_MODE), 5 ms periods, 2 queued. OBSERVED:
+
+```text
+PART 1 (LEGACY MODE, 10 MS PERIODS, 2 QUEUED): END TIME; PCM DONE FAILED 0 STATUS 0 SENT 2483 COMPLETED 2483; 24782 MS STREAMED
+PART 1: 2483 WRITES, 1680 PADDED, 480 TRIMMED, 0 CLIPPED; WRITE-DONE GAP 3555..12402 US
+PART 2 (LOW-LATENCY MODE, 5 MS PERIODS, 2 QUEUED): END TIME; PCM DONE FAILED 0 STATUS 0 SENT 5001 COMPLETED 5001; 24993 MS STREAMED
+PART 2: 5001 WRITES, 192 PADDED, 240 TRIMMED, 12076 CLIPPED; WRITE-DONE GAP 2586..7411 US
+PART 1/2: DSP PIPELINE ... 0 READINGS (99 REFUSED)
+P 27 2     0   240  1238 1000 200 200    0    0   5   0   2   (part 2: 200 periods/s, FIFO 0..240, loop max 2 ms)
+CAPTURE: ... 50055 PACKETS (200 SKIPPED, 3 ZERO-LENGTH, 0 BAD) ... RESULT: PASSTHROUGH RAN 60 S ... NO DSP FAULT
+```
+
+- **Low-latency mode works on this firmware** with the NULL COPP topology (no fallback to the default topology):
+  200 x 5 ms periods per second, WRITE_DONE every 2.6-7.4 ms, padding/trimming only at the start of each part.
+  Our part of the latency in part 2: FIFO 0-5 ms (+3 ms slack) + 2 x 5 ms queued.
+- Main loop now at most 2-3 ms per pass (no console output while streaming); 0 lost capture packets.
+- Part 2's input reached full scale (in-peak 32768 at s 35, 39, 45-46; raw AB13X samples before our x2 gain):
+  12 076 output samples clipped. Cause unknown (hard picking or an input transient).
+- ASM_SESSION_CMD_GET_SESSIONTIME_V3 refused every time. This kernel reads the session time as ASM
+  GET_MTMX_STRTR_PARAMS_V2 (0x10DCF) module AVSYNC 0x10DC6, param SESSION_TIME_V3 0x12F0B (reply 0x10DD0); next
+  image `ff03621e…` uses that.
+
+## 2026-12-02: M5c `passthru` run 5: DSP pipeline measured: 50 ms legacy vs 12.6 ms low-latency
+
+Image `ff03621e…`: run 4 + session time read as ASM GET_MTMX_STRTR_PARAMS_V2 (module AVSYNC, SESSION_TIME_V3),
+every 250 ms; "pipeline" = audio written to the ASM stream - session time rendered (our queued periods included),
+taken from 2 s after each part's start. OBSERVED:
+
+```text
+PART 1 (LEGACY MODE, 10 MS PERIODS, 2 QUEUED): ... SENT 2483 COMPLETED 2483; 24782 MS STREAMED
+PART 1: 2483 WRITES, 1680 PADDED, 480 TRIMMED, 0 CLIPPED; WRITE-DONE GAP 3553..12414 US
+PART 1: DSP PIPELINE (WRITTEN - SESSION TIME) 50000..50000 US, MEAN 50000 US OVER 92 READINGS (0 REFUSED)
+PART 2 (LOW-LATENCY MODE, 5 MS PERIODS, 2 QUEUED): ... SENT 5001 COMPLETED 5001; 24993 MS STREAMED
+PART 2: 5001 WRITES, 240 PADDED, 240 TRIMMED, 0 CLIPPED; WRITE-DONE GAP 2596..7402 US
+PART 2: DSP PIPELINE (WRITTEN - SESSION TIME) 10000..14000 US, MEAN 12641 US OVER 92 READINGS (0 REFUSED)
+CAPTURE: ... 50055 PACKETS (200 SKIPPED, 2 ZERO-LENGTH, 0 BAD) ... 0 ERR-FATAL
+```
+
+- **Legacy: 50 ms in the DSP path, constant** (session time moves in 10 ms steps). **Low-latency: 10-14 ms, mean
+  12.6 ms** (1 ms steps), of which 2 x 5 ms are our own queued periods: the LL path itself adds only ~2-3 ms.
+- Estimated guitar-to-ear in LL (INFERENCE): AB13X ADC + USB ~2-3 ms (its own internal delay unknown) + FIFO
+  ~3-8 ms + 12.6 ms + codec/DAC ~1 ms: roughly 20-25 ms. Legacy ~60 ms.
+- Both parts clean after their start (padding/trimming only in each part's first second); 0 clipped this time
+  (run 4's full-scale input not repeated).
+- Next: LL as the default; smaller periods (2 x 2.5 ms would make the DSP side ~7-8 ms); a soft limiter instead of
+  hard clipping.

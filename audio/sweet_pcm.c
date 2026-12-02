@@ -30,7 +30,7 @@ static void p32(uint8_t *p,uint32_t x){p16(p,x);p16(p+2,x>>16);}
 static uint32_t g32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
 void sweet_pcm_init(struct sweet_pcm *s,uint64_t dsp,uint16_t port,uint16_t port_index)
 {
-    memset(s,0,sizeof(*s));s->dsp=dsp;s->port=port;s->port_index=port_index;s->token=0x140000;s->limit=SWEET_PCM_LIMIT;s->max_inflight=SWEET_PCM_SLOTS;
+    memset(s,0,sizeof(*s));s->dsp=dsp;s->port=port;s->port_index=port_index;s->token=0x140000;s->limit=SWEET_PCM_LIMIT;s->max_inflight=SWEET_PCM_SLOTS;s->period=SWEET_PCM_PERIOD;
     if(!dsp || (dsp&4095u) || dsp>UINT64_MAX-SWEET_PCM_MAP_BYTES){s->failed=s->done=1;s->status=1;}
 }
 int sweet_pcm_set_limit(struct sweet_pcm *s,unsigned periods)
@@ -67,11 +67,11 @@ size_t sweet_pcm_next(struct sweet_pcm *s,uint8_t *out,size_t cap,uint64_t now)
         p16(p,3);p16(p+2,1);p32(p+8,s->dsp);p32(p+12,s->dsp>>32);p32(p+16,SWEET_PCM_MAP_BYTES);
         return pack(s,out,cap,now,ASM,0,MAP,p,20);
     case P_ADM:
-        p16(p+2,1);p16(p+4,s->port);p16(p+6,0xffff);p32(p+8,s->adm_default?0x10314:0x10312);
+        p16(p,s->perf?0x2000u:0);p16(p+2,1);p16(p+4,s->port);p16(p+6,0xffff);p32(p+8,s->adm_default?0x10314:0x10312);
         p16(p+12,2);p16(p+14,16);p32(p+16,48000);p[20]=1;p[21]=2;
         return pack(s,out,cap,now,ADM,s->port,ADM_OPEN,p,28);
     case P_OPEN:
-        p16(p+6,16);p32(p+8,0x10c68);p32(p+12,0x10da5);
+        p32(p,s->perf?0x10000000u:0);p16(p+6,16);p32(p+8,0x10c68);p32(p+12,0x10da5);
         return pack(s,out,cap,now,ASM,STREAM,OPEN,p,16);
     case P_ROUTE:
         p32(p+4,1);p16(p+8,1);p16(p+10,1);p16(p+12,s->copp);
@@ -86,7 +86,7 @@ size_t sweet_pcm_next(struct sweet_pcm *s,uint8_t *out,size_t cap,uint64_t now)
         unsigned slot=0;while(slot<SWEET_PCM_SLOTS && (s->busy&(1u<<slot)))++slot;
         if(slot==SWEET_PCM_SLOTS)return 0;
         uint64_t a=s->dsp+(uint64_t)slot*SWEET_PCM_STRIDE;
-        p32(p,a);p32(p+4,a>>32);p32(p+8,s->handle);p32(p+12,SWEET_PCM_PERIOD);p32(p+16,slot);
+        p32(p,a);p32(p+4,a>>32);p32(p+8,s->handle);p32(p+12,s->period<=SWEET_PCM_STRIDE?s->period:SWEET_PCM_STRIDE);p32(p+16,slot);
         size_t n=sweet_apr_pack(out,cap,APR_MSG_TYPE_SEQ_CMD,ASM,STREAM,STREAM,WTOKEN|((s->sent&0x07ffffffu)<<3)|slot,WRITE,p,32);
         if(n){s->write_token[slot]=WTOKEN|((s->sent&0x07ffffffu)<<3)|slot;s->busy|=1u<<slot;++s->sent;++s->inflight;s->deadline=now+3000;}
         return n;

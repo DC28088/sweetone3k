@@ -13,16 +13,19 @@
 #include "../../platform/otg.h"
 #include "../../platform/spmi.h"
 
-#define PT_MS		60000		/* passthrough time */
-#define PT_VBUS_MAX	(PT_MS + 20000)	/* VBUS time limit (enumeration + passthrough + teardown) */
-#define PT_DIGITAL_DB	(-10)		/* WCD RX digital volume (the tone used -20 dB with -26 dBFS samples) */
-#define PT_INFLIGHT	3		/* 10 ms periods queued at the ADSP */
-#define PT_PREFILL	960		/* FIFO samples before the first write */
-#define PT_TRIM		2880		/* FIFO above this (60 ms) at a write: trimmed back to PT_PREFILL */
+#define PT_PARTS	2		/* A/B in one run: legacy, then low-latency mode */
+#define PT_PART_MS	25000
+#define PT_MS		(PT_PARTS * PT_PART_MS)
+#define PT_VBUS_MAX	(PT_MS + 25000)	/* VBUS time limit (enumeration + passthrough + teardowns) */
+#define PT_DIGITAL_DB	0		/* WCD RX digital volume (run 2 at -10 dB: "faint") */
+#define PT_GAIN		2		/* + 6 dB in software, saturating */
+#define PT_SLACK	144		/* FIFO margin kept after each write (3 ms) against loop/DSP jitter */
+/* at a write: more than period + slack + 2 ms waiting is trimmed to period + slack; the first writes fill every
+ * queue slot at once, so the prefill is inflight x period + slack */
 #define PT_SKIP_PKTS	200		/* first 200 ms of capture discarded (AB13X start-up transient) */
 #define PT_FADE		9600		/* 200 ms fade-in of the output */
 #define FIFO_N		16384u		/* power of two */
-#define PT_SECS		(PT_MS / 1000 + 2)
+#define PT_SECS		(PT_MS / 1000 + 2 * PT_PARTS + 2)
 
 void app_emergency(void) { otg_emergency(); }
 
@@ -34,17 +37,34 @@ static uint32_t f_head, f_tail;		/* head: written, tail: read (free-running) */
 
 static struct {
 	uint32_t pkts, skipped, zero_len, cc_bad, overflow, samples_in;
-	uint32_t writes, pad_samples, trimmed, out_samples;
-	uint32_t done_gap_max_us, done_gap_min_us;
-	uint64_t t_last_done;
 	int started;
 	uint64_t t_first_pkt, t_first_write, t_end;
 } pt;
 
+/* the parts: ASM/ADM performance mode, frames per WRITE, writes queued at the ADSP */
+static const struct { const char *name; unsigned perf, frames, inflight; } parts[PT_PARTS] = {
+	{ "LEGACY MODE, 10 MS PERIODS, 2 QUEUED", 0, 480, 2 },
+	{ "LOW-LATENCY MODE, 5 MS PERIODS, 2 QUEUED", 1, 240, 2 },
+};
+static unsigned cur_part, cur_frames;
+static uint64_t part_t0;
+
+static struct part_stats {
+	uint32_t writes, pad, trim, clipped, sent, completed, status, failed, adm_default, done;
+	uint32_t gap_min_us, gap_max_us, streamed_ms;
+	uint32_t st_n, st_err, st_err_code, st_last_written_us;	/* session-time replies */
+	int32_t lat_min_us, lat_max_us;
+	int64_t lat_sum_us;
+	uint64_t st_last_us;
+	const char *why;
+} ps[PT_PARTS];
+
 static struct pt_sec {
+	uint8_t part;
 	uint16_t fifo_min, fifo_max, peak_in, done;
 	uint16_t pkts, writes, pad, trim;
 	uint16_t gap_max_ms;
+	uint16_t bad, loop_max_ms;		/* capture events lost/bad; slowest main-loop pass */
 } sec[PT_SECS];
 static unsigned nsec;
 
@@ -52,12 +72,12 @@ static uint32_t fifo_level(void) { return f_head - f_tail; }
 
 static void cap_packet(const uint8_t *p, unsigned len, unsigned cc)
 {
-	if (!p) {
+	if (!p || (cc != 1 && cc != 13)) {
 		pt.cc_bad++;
-		return;
+		sec[nsec].bad++;
+		if (!p)
+			return;
 	}
-	if (cc != 1 && cc != 13)
-		pt.cc_bad++;
 	if (!pt.pkts++)
 		pt.t_first_pkt = ticks();
 	if (!len)
@@ -82,35 +102,103 @@ static void cap_packet(const uint8_t *p, unsigned len, unsigned cc)
 	}
 }
 
-/* one 480-frame stereo period from the FIFO into a PCM slot */
+/* one period (cur_frames stereo frames) from the FIFO into a PCM slot */
+static uint32_t fade_n;
 static void fill_slot(unsigned slot)
 {
+	struct part_stats *q = &ps[cur_part];
 	uint32_t lvl = fifo_level();
-	if (lvl > PT_TRIM) {				/* too much buffered (latency): drop the oldest */
-		pt.trimmed += lvl - PT_PREFILL;
-		sec[nsec].trim += (uint16_t)(lvl - PT_PREFILL);
-		f_tail += lvl - PT_PREFILL;
+	if (lvl > cur_frames + PT_SLACK + 96) {		/* more buffered than needed (latency): drop the oldest */
+		uint32_t d = lvl - cur_frames - PT_SLACK;
+		q->trim += d;
+		sec[nsec].trim += (uint16_t)d;
+		f_tail += d;
 	}
 	static int16_t last;
-	uint8_t *q = pcm_mem + slot * SWEET_PCM_STRIDE;
+	uint8_t *o = pcm_mem + slot * SWEET_PCM_STRIDE;
 	unsigned pad = 0;
-	for (unsigned f = 0; f < SWEET_PCM_PERIOD / 4; f++) {
+	for (unsigned f = 0; f < cur_frames; f++) {
 		int32_t v;
 		if (f_tail != f_head)
 			v = last = fifo[f_tail++ & (FIFO_N - 1)];
 		else
 			v = last, pad++;
-		if (pt.out_samples < PT_FADE)
-			v = v * (int32_t)pt.out_samples / PT_FADE;
-		pt.out_samples++;
+		v *= PT_GAIN;
+		if (v > 32767)
+			v = 32767, q->clipped++;
+		else if (v < -32768)
+			v = -32768, q->clipped++;
+		if (fade_n < PT_FADE)
+			v = v * (int32_t)fade_n / PT_FADE;
+		fade_n++;
 		uint16_t u = (uint16_t)(int16_t)v;
-		q[f * 4 + 0] = q[f * 4 + 2] = (uint8_t)u;
-		q[f * 4 + 1] = q[f * 4 + 3] = (uint8_t)(u >> 8);
+		o[f * 4 + 0] = o[f * 4 + 2] = (uint8_t)u;
+		o[f * 4 + 1] = o[f * 4 + 3] = (uint8_t)(u >> 8);
 	}
-	pt.pad_samples += pad;
+	q->pad += pad;
 	sec[nsec].pad += (uint16_t)pad;
-	pt.writes++;
+	q->writes++;
 	sec[nsec].writes++;
+}
+
+/* Session time (microseconds the session has rendered), as q6asm_get_session_time on this kernel: ASM
+ * GET_MTMX_STRTR_PARAMS_V2 for module AVSYNC, param SESSION_TIME_V3 (the older GET_SESSIONTIME_V3 command is refused
+ * by this firmware, run 4). Written - rendered = what sits in the DSP pipeline (our queued periods included).
+ * Replies are taken here, never printed. */
+#define ASM_GET_SESSIONTIME	0x10dcfu	/* ASM_SESSION_CMD_GET_MTMX_STRTR_PARAMS_V2 */
+#define ASM_SESSIONTIME_RSP	0x10dd0u	/* ..._CMDRSP_... : err, param_hdr_v1 (12 bytes), session_time_v3 */
+#define MTMX_AVSYNC		0x10dc6u
+#define MTMX_SESSION_TIME_V3	0x12f0bu
+static uint32_t st_seq;
+
+static uint32_t le32p(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+static int pt_apr_hook(const struct sweet_apr_msg *m)
+{
+	struct part_stats *q = &ps[cur_part];
+	uint32_t op = 0, st = 0;
+	if (m->opcode != ASM_SESSIONTIME_RSP) {
+		if (!sweet_apr_basic_result(m, &op, &st) && op == ASM_GET_SESSIONTIME) {
+			q->st_err++;			/* command refused */
+			if (!q->st_err_code)
+				q->st_err_code = st;
+			return 1;
+		}
+		return 0;
+	}
+	if (m->payload_len < 24 || le32p(m->payload) || le32p(m->payload + 4) != MTMX_AVSYNC ||
+	    le32p(m->payload + 8) != MTMX_SESSION_TIME_V3) {
+		q->st_err++;
+		if (!q->st_err_code)
+			q->st_err_code = m->payload_len >= 4 ? le32p(m->payload) : 0xffffffffu;
+		return 1;
+	}
+	uint64_t sess = le32p(m->payload + 16) | (uint64_t)le32p(m->payload + 20) << 32;
+	uint64_t written = (uint64_t)pcm.sent * cur_frames * 1000000 / 48000;
+	q->st_last_us = sess, q->st_last_written_us = (uint32_t)written;
+	if (ms_since(part_t0) >= 2000) {		/* after the start-up */
+		int32_t lat = (int32_t)((int64_t)written - (int64_t)sess);
+		if (!q->st_n || lat < q->lat_min_us)
+			q->lat_min_us = lat;
+		if (!q->st_n || lat > q->lat_max_us)
+			q->lat_max_us = lat;
+		q->lat_sum_us += lat;
+		q->st_n++;
+	}
+	return 1;
+}
+
+static void query_session_time(void)
+{
+	uint8_t b[64], p[28] = { 0 };
+	const uint32_t v[7] = { 0, 0, 0, 0 /* direction RX */, MTMX_AVSYNC, MTMX_SESSION_TIME_V3, 12 + 28 };
+	for (unsigned i = 0; i < 7; i++)
+		p[4 * i] = (uint8_t)v[i], p[4 * i + 1] = (uint8_t)(v[i] >> 8), p[4 * i + 2] = (uint8_t)(v[i] >> 16),
+		p[4 * i + 3] = (uint8_t)(v[i] >> 24);
+	size_t n = sweet_apr_pack(b, sizeof(b), APR_MSG_TYPE_SEQ_CMD, 7, 0x101, 0x101, 0x7e000000u | (st_seq++ & 0xffffff),
+				  ASM_GET_SESSIONTIME, p, sizeof(p));
+	if (n)
+		edge_apr_send(b, n);
 }
 
 /* exactly one sequencer step (in the write phase: the write for the slot just filled) */
@@ -164,6 +252,127 @@ static int adsp_fatal(void)
 		return 1;
 	}
 	return 0;
+}
+
+/* One part: open the ASM/ADM stream in the part's mode, stream for ms, drain and tear down. Returns NULL when it
+ * ran its time, else why it stopped. Nothing is printed while streaming (a console line costs 6-14 ms, run 3). */
+static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
+{
+	struct part_stats *q = &ps[k];
+	const char *why = 0;
+	cur_part = k, cur_frames = parts[k].frames;
+	sweet_pcm_init(&pcm, PCM_IOVA | PCM_ALIAS, AFE_PORT_ID_RX_CODEC_DMA_RX_0, AFE_PORT_INDEX_RX_CODEC_DMA_RX_0);
+	sweet_pcm_set_limit(&pcm, SWEET_PCM_STREAM_LIMIT);
+	pcm.max_inflight = parts[k].inflight;
+	pcm.perf = parts[k].perf;
+	pcm.period = cur_frames * 4;
+	pcm_active = 1;
+	f_tail = f_head;				/* start from fresh samples */
+	pt.started = 0, fade_n = 0;
+	q->gap_min_us = 0xffffffffu;
+	uint64_t t0 = ticks(), t_otg = t0, t_adsp = t0, t_sec = t0, t_st = t0, t_loop = t0, t_last_done = 0, t_first = 0;
+	part_t0 = t0;
+	unsigned done_seen = 0;
+	uint32_t prefill = parts[k].inflight * cur_frames + PT_SLACK;
+	sec[nsec].part = (uint8_t)k;
+	while (ms_since(t0) < ms) {
+		uint64_t t_now = ticks();
+		uint32_t lm = (uint32_t)((t_now - t_loop) * 1000 / tick_hz());
+		if (lm > sec[nsec].loop_max_ms)
+			sec[nsec].loop_max_ms = (uint16_t)lm;
+		t_loop = t_now;
+		xhci_audio_poll(cap_packet);
+		edge_poll(0);
+		if (pcm.completed != done_seen) {
+			uint64_t now = ticks();
+			if (t_last_done && pcm.completed == done_seen + 1) {
+				uint32_t us = (uint32_t)((now - t_last_done) * 1000000 / tick_hz());
+				if (us > q->gap_max_us)
+					q->gap_max_us = us;
+				if (us < q->gap_min_us)
+					q->gap_min_us = us;
+				if (us / 1000 > sec[nsec].gap_max_ms)
+					sec[nsec].gap_max_ms = (uint16_t)(us / 1000);
+			}
+			sec[nsec].done += (uint16_t)(pcm.completed - done_seen);
+			t_last_done = now;
+			done_seen = pcm.completed;
+		}
+		if (sweet_pcm_streaming(&pcm)) {
+			int slot;
+			while ((slot = sweet_pcm_free_slot(&pcm)) >= 0) {
+				if (!pt.started) {
+					if (fifo_level() < prefill)
+						break;
+					pt.started = 1;
+					t_first = ticks();
+					if (!pt.t_first_write)
+						pt.t_first_write = t_first;
+				}
+				fill_slot((unsigned)slot);
+				if (pcm_send_one() <= 0)
+					break;
+			}
+			if (pt.started && ms_since(t_st) >= 250) {
+				t_st = ticks();
+				query_session_time();
+			}
+		} else {
+			pcm_pump();
+		}
+		uint32_t lvl = fifo_level();
+		if (lvl < sec[nsec].fifo_min)
+			sec[nsec].fifo_min = (uint16_t)lvl;
+		if (lvl > sec[nsec].fifo_max)
+			sec[nsec].fifo_max = (uint16_t)(lvl > 0xffff ? 0xffff : lvl);
+		if (pcm.failed) {
+			why = "PCM FAILED";
+			break;
+		}
+		if (ms_since(t_otg) >= 20) {
+			t_otg = ticks();
+			if (otg_poll(&og, PT_VBUS_MAX) != OTG_ON) {
+				why = og.why_off ? og.why_off : "VBUS OFF";
+				break;
+			}
+		}
+		if (ms_since(t_adsp) >= 100) {
+			t_adsp = ticks();
+			if (adsp_fatal()) {
+				*fatal = 1;
+				why = "ADSP FATAL";
+				break;
+			}
+		}
+		if (ms_since(t_sec) >= 1000) {
+			t_sec += tick_hz();
+			if (nsec + 1 < PT_SECS) {
+				nsec++;
+				sec[nsec].fifo_min = 0xffff;
+				sec[nsec].part = (uint8_t)k;
+			}
+		}
+	}
+	q->streamed_ms = t_first ? (uint32_t)ms_since(t_first) : 0;
+	/* drain the queued writes, then the ordered teardown (pause, close, ADM close, unmap) */
+	sweet_pcm_stop(&pcm);
+	uint64_t t = ticks();
+	while (!pcm.done && ms_since(t) < 3000) {
+		xhci_audio_poll(cap_packet);
+		edge_poll(1);
+		pcm_pump();
+	}
+	pcm_active = 0;
+	q->sent = pcm.sent, q->completed = pcm.completed, q->status = pcm.status, q->failed = pcm.failed;
+	q->adm_default = pcm.adm_default, q->done = pcm.done;
+	q->why = why ? why : !pcm.done ? "TEARDOWN TIMEOUT" : "TIME";
+	if (!why && (!pcm.done || pcm.failed))
+		why = "PCM TEARDOWN";
+	if (nsec + 1 < PT_SECS) {			/* the next part starts on a new line of the table */
+		nsec++;
+		sec[nsec].fifo_min = 0xffff;
+	}
+	return why;
 }
 
 /* Returns 0 when the passthrough ran its full time; otherwise the step it stopped at (> 0). */
@@ -225,104 +434,28 @@ static int stage3p(void)
 		goto host_off;
 	}
 
-	sweet_pcm_init(&pcm, PCM_IOVA | PCM_ALIAS, AFE_PORT_ID_RX_CODEC_DMA_RX_0, AFE_PORT_INDEX_RX_CODEC_DMA_RX_0);
-	sweet_pcm_set_limit(&pcm, SWEET_PCM_STREAM_LIMIT);
-	pcm.max_inflight = PT_INFLIGHT;
-	pcm_active = 1;
+	apr_hook = pt_apr_hook;
 	fb_color(C_GREEN);
-	kprintf("%5lu >>> PLAY! PASSTHROUGH FOR 60 S (CLEAN GUITAR, NO EFFECTS)\n", edge_ms());
+	kprintf("%5lu >>> PLAY! PASSTHROUGH FOR %u S IN %u PARTS (CLEAN GUITAR). PART 1: %s\n", edge_ms(), PT_MS / 1000,
+		PT_PARTS, parts[0].name);
 	fb_color(C_WHITE);
-
-	uint64_t t0 = ticks(), t_otg = ticks(), t_adsp = ticks(), t_sec = ticks();
 	sec[0].fifo_min = 0xffff;
-	pt.done_gap_min_us = 0xffffffffu;
-	unsigned done_seen = 0;
-	while (ms_since(t0) < PT_MS) {
-		xhci_audio_poll(cap_packet);
-		edge_poll(0);
-		if (pcm.completed != done_seen) {
-			uint64_t now = ticks();
-			if (pt.t_last_done && pcm.completed == done_seen + 1) {
-				uint32_t us = (uint32_t)((now - pt.t_last_done) * 1000000 / tick_hz());
-				if (us > pt.done_gap_max_us)
-					pt.done_gap_max_us = us;
-				if (us < pt.done_gap_min_us)
-					pt.done_gap_min_us = us;
-				if (us / 1000 > sec[nsec].gap_max_ms)
-					sec[nsec].gap_max_ms = (uint16_t)(us / 1000);
-			}
-			sec[nsec].done += (uint16_t)(pcm.completed - done_seen);
-			pt.t_last_done = now;
-			done_seen = pcm.completed;
+	for (unsigned k = 0; k < PT_PARTS && !fatal; k++) {
+		if (k) {
+			fb_color(C_GREEN);
+			kprintf("%5lu >>> PART %u: %s\n", edge_ms(), k + 1, parts[k].name);
+			fb_color(C_WHITE);
 		}
-		if (sweet_pcm_streaming(&pcm)) {
-			int slot;
-			while ((slot = sweet_pcm_free_slot(&pcm)) >= 0) {
-				if (!pt.started) {
-					if (fifo_level() < PT_PREFILL)
-						break;
-					pt.started = 1;
-					pt.t_first_write = ticks();
-				}
-				fill_slot((unsigned)slot);
-				if (pcm_send_one() <= 0)
-					break;
-			}
-		} else {
-			pcm_pump();
-		}
-		uint32_t lvl = fifo_level();
-		if (lvl < sec[nsec].fifo_min)
-			sec[nsec].fifo_min = (uint16_t)lvl;
-		if (lvl > sec[nsec].fifo_max)
-			sec[nsec].fifo_max = (uint16_t)(lvl > 0xffff ? 0xffff : lvl);
-		if (pcm.failed) {
-			why_end = "PCM FAILED";
+		const char *w = stream_part(k, PT_PART_MS, &fatal);
+		if (w) {
+			why_end = w;
 			break;
 		}
-		if (ms_since(t_otg) >= 20) {
-			t_otg = ticks();
-			if (otg_poll(&og, PT_VBUS_MAX) != OTG_ON) {
-				why_end = og.why_off ? og.why_off : "VBUS OFF";
-				break;
-			}
-		}
-		if (ms_since(t_adsp) >= 100) {
-			t_adsp = ticks();
-			if (adsp_fatal()) {
-				fatal = 1;
-				why_end = "ADSP FATAL";
-				break;
-			}
-		}
-		if (ms_since(t_sec) >= 1000) {
-			t_sec += tick_hz();
-			fb_color(C_GREEN);
-			kprintf("%5lu PT %2u S: FIFO %u..%u IN-PEAK %u WRITES %u DONE %u PAD %u TRIM %u\n", edge_ms(), nsec,
-				sec[nsec].fifo_min, sec[nsec].fifo_max, sec[nsec].peak_in, sec[nsec].writes, sec[nsec].done,
-				sec[nsec].pad, sec[nsec].trim);
-			fb_color(C_WHITE);
-			if (nsec % 10 == 9)
-				rpc_line();
-			if (nsec + 1 < PT_SECS) {
-				nsec++;
-				sec[nsec].fifo_min = 0xffff;
-			}
-		}
 	}
+	apr_hook = 0;
 	pt.t_end = ticks();
-	if (pcm.failed || fatal || strcmp(why_end, "TIME"))
+	if (fatal || strcmp(why_end, "TIME"))
 		rc = 8;
-
-	/* drain the queued writes, then the ordered teardown (pause, close, ADM close, unmap) */
-	sweet_pcm_stop(&pcm);
-	t = ticks();
-	while (!pcm.done && ms_since(t) < 3000) {
-		xhci_audio_poll(cap_packet);
-		edge_poll(1);
-		pcm_pump();
-	}
-	pcm_active = 0;
 	fsr = out_fault();
 host_off:
 	xhci_stop();
@@ -352,20 +485,28 @@ out_off:
 	kprintf("CAPTURE: RATE READ %u, FU5 MUTE %u VOLUME %d; %u PACKETS (%u SKIPPED, %u ZERO-LENGTH, %u BAD), %u SAMPLES IN, "
 		"%u FIFO OVERFLOW\n", au.rate_read, au.mute, au.vol, pt.pkts, pt.skipped, pt.zero_len, pt.cc_bad,
 		pt.samples_in, pt.overflow);
-	kprintf("PCM: %s FAILED %u STATUS %x SENT %u COMPLETED %u STREAM %u COPP %u MAPPED %u; SMMU FSR %x\n",
-		pcm.done ? "DONE" : "NOT DONE", pcm.failed, pcm.status, pcm.sent, pcm.completed, pcm.stream_open,
-		pcm.copp_open, pcm.mapped, fsr);
-	uint64_t run = pt.t_first_write && pt.t_end > pt.t_first_write ? pt.t_end - pt.t_first_write : 0;
-	kprintf("OUT: %u WRITES (%u QUEUED AT MOST), %u SAMPLES, %u PADDED, %u TRIMMED; WRITE-DONE GAP %u..%u US; "
-		"FIRST WRITE %lu MS AFTER THE FIRST PACKET; %lu MS STREAMED\n", pt.writes, PT_INFLIGHT, pt.out_samples,
-		pt.pad_samples, pt.trimmed, pt.done_gap_min_us == 0xffffffffu ? 0 : pt.done_gap_min_us, pt.done_gap_max_us,
-		pt.t_first_write ? (unsigned long)((pt.t_first_write - pt.t_first_pkt) * 1000 / tick_hz()) : 0ul,
-		(unsigned long)(run * 1000 / tick_hz()));
-	kprintf("PER SECOND: S FIFO-MIN FIFO-MAX IN-PEAK PKTS WRITES DONE PAD TRIM MAX-DONE-GAP-MS\n");
+	kprintf("OUT: GAIN CODEC %d DB + SOFTWARE X%d; FIFO SLACK %u SAMPLES; SMMU FSR %x; FIRST WRITE %lu MS AFTER THE FIRST "
+		"PACKET\n", PT_DIGITAL_DB, PT_GAIN, PT_SLACK, fsr,
+		pt.t_first_write ? (unsigned long)((pt.t_first_write - pt.t_first_pkt) * 1000 / tick_hz()) : 0ul);
+	for (unsigned k = 0; k < PT_PARTS; k++) {
+		struct part_stats *q = &ps[k];
+		kprintf("PART %u (%s): END %s; PCM %s FAILED %u STATUS %x SENT %u COMPLETED %u%s; %u MS STREAMED\n", k + 1,
+			parts[k].name, q->why ? q->why : "NOT RUN", q->done ? "DONE" : "NOT DONE", q->failed, q->status, q->sent,
+			q->completed, q->adm_default ? " (DEFAULT TOPO)" : "", q->streamed_ms);
+		kprintf("PART %u: %u WRITES, %u PADDED, %u TRIMMED, %u CLIPPED; WRITE-DONE GAP %u..%u US\n", k + 1, q->writes,
+			q->pad, q->trim, q->clipped, q->gap_min_us == 0xffffffffu ? 0 : q->gap_min_us, q->gap_max_us);
+		kprintf("PART %u: DSP PIPELINE (WRITTEN - SESSION TIME) %d..%d US, MEAN %d US OVER %u READINGS (%u REFUSED); "
+			"FIRST ERROR %x; LAST SESSION %lu US OF %u WRITTEN\n", k + 1, q->lat_min_us, q->lat_max_us,
+			q->st_n ? (int)(q->lat_sum_us / q->st_n) : 0, q->st_n, q->st_err, q->st_err_code,
+			(unsigned long)q->st_last_us, q->st_last_written_us);
+	}
+	rpc_line();
+	kprintf("PER SECOND: S PART FIFO-MIN FIFO-MAX IN-PEAK PKTS WRITES DONE PAD TRIM MAX-DONE-GAP-MS BAD LOOP-MAX-MS\n");
 	for (unsigned i = 0; i <= nsec && i < PT_SECS; i++) {
-		kprintf("P %2u %5u %5u %5u %4u %3u %3u %4u %4u %3u\n", i, sec[i].fifo_min == 0xffff ? 0 : sec[i].fifo_min,
-			sec[i].fifo_max, sec[i].peak_in, sec[i].pkts, sec[i].writes, sec[i].done, sec[i].pad, sec[i].trim,
-			sec[i].gap_max_ms);
+		kprintf("P %2u %u %5u %5u %5u %4u %3u %3u %4u %4u %3u %3u %3u\n", i, sec[i].part + 1,
+			sec[i].fifo_min == 0xffff ? 0 : sec[i].fifo_min, sec[i].fifo_max, sec[i].peak_in, sec[i].pkts,
+			sec[i].writes, sec[i].done, sec[i].pad, sec[i].trim, sec[i].gap_max_ms, sec[i].bad,
+			sec[i].loop_max_ms);
 		if ((i & 7) == 7)
 			usbnet_flush(500);
 	}
