@@ -883,3 +883,43 @@ UI: CORE 3 RC 0, STARTED 1 EXITED 1, 10875 FRAMES, 52 TAPS; TOUCH RC 0; 2 AMP/BY
   had piled up. These account for the glitch count; the 31 bad packets are all in the last second (unplug).
 - Fix built, NOT yet run (image after `c0d9df06`): after a load the engine skips the piled-up input; a gap fades the
   held sample out (x31/32 per frame) and the audio after it fades in over 5 ms.
+
+## 2026-12-03: B1 `btdiag` run 1: WCN3990 Bluetooth controller up from bare metal with its firmware, first try
+
+Image `e6525af8…` (`make btdiag`; PC plugged in, nothing to do on the phone): `platform/bt.c`, re-implemented from
+ios-sweet's working driver (xnu patch 0154, from Bergamota's MIT code; Linux btqca.c / hci_qca.c / qcom_geni_serial.c):
+GCC vote for QUP0 m/s AHB + SE3, GPLL0 check, TLMM south GPIO 38-41 to qup03, GENI UART (FIFO mode, 8N1), rails
+L10A 1.8 V / L1C 1.8 V / L2C 1.304 V / L10C 3.312 V (on only), 0xc0 pulse at 2400 baud, 0xfc at 115200, then HCI;
+setup as ios-sweet's working settings (sweetbtfast=1 sweetbtibs=1): baud change to 3 Mbaud first, rampatch, NVM
+(HCI tag baud code -> 3 Mbaud, in-band sleep + deep sleep on), HCI Reset; then 20 s idle and one command. Firmware
+`crbtfw21.tlv` + `crnv21.bin` from `local/bt/` in the payload. OBSERVED:
+
+```text
+BT GPLL0: MODE d0100005 L 31 FRAC 4000 USER 103 -> 600000000 HZ, EVEN 300000000 HZ
+BT S3 RCG: CMD 0 CFG 100000 DFS 8020
+BT SE3: FW 20c, QUP 20000000 (OVERSAMPLING 32), FIFO TX 16 RX 32 WORDS
+BT RAIL ldoa10 @41e00: 1800 MV HPM ON (RC 0 0 0)   (ldoc1, ldoc2, ldoc10 likewise RC 0)
+BT HCI RESET (ROM): 0e 04 01 03 0c 00
+BT LOCAL VERSION (ROM): HCI 8 REV 0, LMP 8 SUB 2be, MANUFACTURER 1d
+BT QCA: PRODUCT a PATCH 1 ROM 201 SOC 40020140 -> FILES CRBTFW21.TLV / CRNV21.BIN
+BT UART 3000000 BAUD: 96000000 HZ (ROW 8) / DIV 1 / OS 32
+BT FW PATCH: DONE IN 1393 MS (230076 bytes, 947 segments, mode 3)
+BT FW NVM: DONE IN 40 MS
+BT HCI RESET (PATCHED): 0e 04 01 03 0c 00
+BT LOCAL VERSION (PATCHED): HCI 10 REV 0, LMP 10 SUB 2be, MANUFACTURER 1d
+BT IBS: RX SLEEP_IND / RX WAKE_ACK / RX WAKE_IND
+ 23003 BT READ LOCAL VERSION AFTER IDLE: OK (0)
+RESULT: BLUETOOTH CONTROLLER UP WITH FIRMWARE: RC 0 STAGE 12; ... PATCH 1 -> 2; HCI 10 LMP 10 ...; BAUD 3000000
+BT STATS: 977 COMMANDS, 404 RX BYTES, 0 RX FIFO ERRORS, 1 TIMEOUTS, 0 UNMATCHED; IBS: 1 SLEEP_IND, 1 WAKE_IND RX,
+  1 WAKE_IND TX, 1 WAKE_ACK TX, 0 WAKE FAILURES
+```
+
+- The controller answers at the ROM (Bluetooth 4.2, HCI 8) and, after the 230 kB rampatch at 3 Mbaud (1.4 s) and the
+  NVM, as Bluetooth 5.1 (HCI/LMP 10), manufacturer 0x1d (Qualcomm), patch version 1 -> 2.
+- In-band sleep works: the controller went to sleep while idle and the 0xfd/0xfc wake handshake brought it back for
+  the next command.
+- The S3 RCG is not in DFS mode here (dfs 0x8020, bit 0 clear): the clock rows are programmed directly (7.3728 MHz for
+  2400/115200, 96 MHz for 3 Mbaud), as in ios-sweet. The one timeout is the baud-change event (Linux drops it too).
+- Read BD_ADDR answered (not all zero); the address is a device identifier and is only logged masked. B2 will set
+  our own locally administered address.
+- Next: B2, an LE peripheral (advertising, one GATT service) that a PC can connect to.

@@ -208,8 +208,10 @@ here like the touch driver, not copied): QUP0 SE3 GENI UART at 0x88c000 (GCC vot
 TLMM south GPIO 38-41, RPMh rails L10A (vdd-io), L1C (xtal), L2C (core), L10C (pa); power-off pulse at 2400 baud,
 power-on pulse at 115200, then HCI; firmware `crbtfw21.tlv` + `crnv21.bin` (from the phone's bluetooth partition,
 copied to `local/bt/`, gitignored). Never vote an RPMh rail off (an off vote also drops ABL's vote; ios-sweet boot
-0116hw panicked). Wi-Fi is not planned: on this SoC its firmware runs in the modem, and ios-sweet's attempt stopped
-at the modem's WLAN PD staying UNINIT. Tones sent over the air live in RAM only (nothing is written to storage).
+0116hw panicked). Wi-Fi is not planned for now: on this SoC its firmware runs in the modem. ios-sweet had it working
+(DHCP on 2026-10-25, image 0145; later regressed: the modem's WLAN PD stayed UNINIT on 2026-11-19), but with iOS
+supplying WPA2, DHCP and the IP stack; bare metal would need the modem boot, the WLAN firmware's QMI/WMI interface,
+a WPA2 supplicant and an IP stack of our own. Tones sent over the air live in RAM only (nothing is written to storage).
 
 ## 8. Open questions
 

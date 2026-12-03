@@ -31,7 +31,7 @@ CHECK_RELOCS = bad=$$($(READELF) -rW $@ | grep -E '^[0-9a-f]+ ' | grep -v R_AARC
 PLATFORM_SRC := platform/fb.c platform/fdt.c platform/sys.c platform/mmu.c platform/payload.c libc-min/string.c platform/usbnet.c platform/spmi.c
 BOOTDIAG_SRC := apps/bootdiag/main.c $(PLATFORM_SRC)
 
-.PHONY: all bootdiag enginetest audiodiag passthru usbdiag usbvbus usbhost usbclk touchdiag clean
+.PHONY: all bootdiag enginetest audiodiag passthru usbdiag usbvbus usbhost usbclk touchdiag btdiag clean
 all: bootdiag enginetest
 audiodiag: $(BUILD)/audiodiag/boot.img
 passthru: $(BUILD)/passthru/boot.img
@@ -40,6 +40,7 @@ usbvbus: $(BUILD)/usbvbus/boot.img
 usbhost: $(BUILD)/usbhost/boot.img
 usbclk: $(BUILD)/usbclk/boot.img
 touchdiag: $(BUILD)/touchdiag/boot.img
+btdiag: $(BUILD)/btdiag/boot.img
 bootdiag: $(BUILD)/bootdiag/boot.img
 enginetest: $(BUILD)/enginetest/boot.img
 
@@ -300,6 +301,37 @@ $(TD)/Image: $(TD)/image.elf
 $(TD)/boot.img: $(TD)/Image $(BUILD)/ramdisk-empty.gz
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
 	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BUILD)/ramdisk-empty.gz --dtb $(STOCK_DTB) -o $@
+	sha256sum $@ | tee $@.sha256
+
+# ---- btdiag (B1): WCN3990 Bluetooth controller bring-up (firmware from local/bt, never in git) ----
+BTD     := $(BUILD)/btdiag
+BT_FW   ?= local/bt
+BTD_SRC := apps/btdiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/bt.c
+BTD_OBJ := $(BTD)/start.o $(patsubst %.c,$(BTD)/%.o,$(BTD_SRC))
+
+$(BTD)/start.o: boot/start.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BTD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BTD)/image.elf: $(BTD_OBJ) boot/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) $(BTD_OBJ) -o $@
+	@$(CHECK_RELOCS)
+
+$(BTD)/Image: $(BTD)/image.elf
+	$(OBJCOPY) -O binary $< $@
+	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
+
+$(BTD)/payload.bin: tools/mkpayload.py $(BT_FW)/crbtfw21.tlv $(BT_FW)/crnv21.bin
+	@mkdir -p $(dir $@)
+	$(PYTHON) -I tools/mkpayload.py $@ bt/crbtfw21.tlv=$(BT_FW)/crbtfw21.tlv bt/crnv21.bin=$(BT_FW)/crnv21.bin
+
+$(BTD)/boot.img: $(BTD)/Image $(BTD)/payload.bin
+	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
+	$(MKBOOTIMG) $(BOOTIMG_ARGS) --kernel $< --ramdisk $(BTD)/payload.bin --dtb $(STOCK_DTB) -o $@
 	sha256sum $@ | tee $@.sha256
 
 # ---- usbclk (M5a): xHCI frame-clock test, hands-free, no VBUS (no SPMI writes) ----

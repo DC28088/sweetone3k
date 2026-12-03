@@ -23,8 +23,9 @@ engine on cpu6 -> WCD9375 headphone jack via the ADSP. Touch UI on cpu3.
 | Noise gate (150 ms hold, exponential release) | Works |
 | Tone manager on the PC (`tools/tonemgr.py`) | Tested on the PC (upload, reject, rename, apply, build); page not yet used by the user |
 | Switch de-click (skip piled-up input, fade gaps) | Built into image `24ea25d1…`, NOT yet run on the phone |
-| Bluetooth (B1-B3) | Started: plan + firmware in `local/bt/`; no code yet |
-| Wi-Fi | Not planned (firmware runs in the modem; ios-sweet stopped at WLAN PD UNINIT) |
+| Bluetooth B1: WCN3990 controller + firmware (`make btdiag`) | Works (2026-12-03, first try): BT 5.1 firmware, 3 Mbaud, in-band sleep |
+| Bluetooth B2-B3 (LE peripheral, tones/controls over BLE) | Not started |
+| Wi-Fi | Not planned for now: firmware runs in the modem; worked in ios-sweet (2026-10-25) only with iOS's WPA2/IP stack |
 
 Known issue: constant noise from the USB-C side, present with the guitar unplugged (USER, 2026-12-03). The gate
 hides it between notes. Not measured yet: whether it is a steady tone (a notch filter could help) or broadband hiss
@@ -49,11 +50,11 @@ manager's library), `local/logs/` (device logs: raw, keep local), `local/ref/` (
 
 - Commits 2026-12-03: `0c3e73c` nam2namb.py, `76897c6` UI/gate/selector, `10c80e8` tone manager + plan, then these
   notes. First push of the repository to GitHub (public) on 2026-12-03.
-- Next action: **B1 `btdiag`**: bring up the WCN3990 Bluetooth controller from bare metal. Re-implement (as with
-  `platform/touch.c`) from ios-sweet's working `xnu/patches/0154-sweet-bluetooth-wcn3990-uart.patch` (read-only),
-  function `wl_bt()`: GCC clocks for QUP0 SE3, RCG for the baud rates, TLMM pins 38-41 to UART, GENI UART at
-  0x88c000, RPMh rails L10A/L1C/L2C/L10C (never vote a rail off), 2400-baud power-off pulse, 115200-baud power-on
-  pulse, HCI Reset, Read Local Version, QCA version, rampatch + NVM download, baud switch, BD address. Exit: those
-  replies in the log.
+- B1 done (2026-12-03): `platform/bt.c` + `apps/btdiag`, image `e6525af8…`; see the hardware log.
+- Next action: **B2**: an LE peripheral on top of `bt.c`: set a locally administered random/static address, LE
+  advertising with a name (e.g. "SWEETONE3K"), accept one connection, L2CAP fixed channel 4 (ATT) with a minimal GATT
+  server (one service: a readable characteristic first). Exit: BlueZ on the PC (`bluetoothctl` / Python `bleak`)
+  connects and reads it. Then B3: write characteristics for a .namb transfer (MTU exchange, chunked writes, CRC
+  checked by namb_verify_crc) and GAIN/GATE/VOL/capture, run inside the passthrough on a spare core.
 - Also open: run image `24ea25d1` (de-click) on the phone; T2 (tones over USB at boot); noise measurement; a licence
   for this repository (none yet); permission to adapt ios-sweet's unlicensed code (so far re-implemented).
