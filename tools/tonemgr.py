@@ -10,6 +10,8 @@ converts them for the phone and puts the chosen ones on the next boot.
 - "Apply" writes the chosen .namb files to local/models/ as NN-NAME.namb (the order); the phone lists them in that
   order and drops the NN- prefix. "Build" runs make passthru. "Boot" starts the USB log (tools/usblog.py) and
   fastboot-boots the image (temporary: nothing is flashed).
+- "Phone over Bluetooth" (tools/btctl.py): pair with the running amp, send a tone to it without a rebuild (kept
+  until the phone powers off), switch tones and set GAIN / GATE / VOL / TRACK.
 
 Listens on 127.0.0.1 only; every POST needs the X-Tonemgr header, so other web pages cannot drive it.
 """
@@ -30,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, '..'))
 sys.path.insert(0, HERE)
 import nam2namb  # noqa: E402
+import btctl  # noqa: E402
 
 TONES = os.path.join(ROOT, 'local', 'tones')
 MODELS = os.path.join(ROOT, 'local', 'models')
@@ -194,6 +197,33 @@ def status():
 	return s
 
 
+bt_lock = threading.Lock()
+
+
+def phone_call(fn):
+	"""Run fn(phone) on a fresh control channel; errors become {'error': ...} for the page."""
+	if not bt_lock.acquire(timeout=60):
+		return {'error': 'the phone is busy'}
+	try:
+		with btctl.Phone() as ph:
+			return {'status': fn(ph)}
+	except (btctl.BtError, OSError) as e:
+		return {'error': str(e)}
+	finally:
+		bt_lock.release()
+
+
+def phone_send(ph, tid, size):
+	t = json.load(open(os.path.join(TONES, os.path.basename(tid), 'meta.json')))
+	if size not in t.get('sizes', []):
+		raise btctl.BtError('this tone has no A2-%s capture' % size)
+	data = open(os.path.join(TONES, t['id'], size + '.namb'), 'rb').read()
+	name = t['name'] + (' LITE' if size == 'lite' else '')
+	idx = ph.put(data, name)
+	ph.select(idx)
+	return ph.wait_loaded()
+
+
 class H(http.server.BaseHTTPRequestHandler):
 	def log_message(self, fmt, *a):
 		pass
@@ -264,6 +294,25 @@ class H(http.server.BaseHTTPRequestHandler):
 			if u.path == '/api/boot':
 				boot()
 				return self.send(200, {'ok': True})
+			if u.path == '/api/phone/pair':
+				if not bt_lock.acquire(timeout=60):
+					return self.send(409, {'error': 'the phone is busy'})
+				try:
+					msgs = []
+					btctl.pair(log=msgs.append)
+				except (btctl.BtError, OSError, subprocess.TimeoutExpired) as e:
+					return self.send(200, {'error': str(e)})
+				finally:
+					bt_lock.release()
+				return self.send(200, {'ok': True, 'log': msgs})
+			if u.path == '/api/phone/status':
+				return self.send(200, phone_call(lambda ph: ph.status()))
+			if u.path == '/api/phone/send':
+				return self.send(200, phone_call(lambda ph: phone_send(ph, a['id'], a.get('size', 'full'))))
+			if u.path == '/api/phone/select':
+				return self.send(200, phone_call(lambda ph: (ph.select(int(a['index'])), ph.wait_loaded())[1]))
+			if u.path == '/api/phone/set':
+				return self.send(200, phone_call(lambda ph: ph.set(*(a.get(k) for k in ('gain', 'gate', 'vol', 'track')))))
 		except (ValueError, KeyError, OSError) as e:
 			return self.send(400, {'error': str(e)})
 		self.send(404, {'error': 'not found'})
@@ -291,18 +340,33 @@ button:disabled{opacity:.45;cursor:default}
 .bar{display:flex;gap:10px;align-items:center;margin-top:20px;flex-wrap:wrap}.count{color:var(--dim);margin-left:auto}
 pre{background:#0b0d11;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:260px;overflow:auto;font-size:12px;white-space:pre-wrap}
 .steps{color:var(--dim);font-size:13.5px;margin-top:14px}
+h2{font-size:17px;margin:34px 0 4px}label{color:var(--dim);font-size:13px}
+input[type=number]{background:var(--panel);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px}
+tr.cur td{color:#7fd39a;font-weight:600}
 </style></head><body><main>
 <h1>SweetOne3K tones</h1>
 <p class="sub">TONE3000 A2 captures for the phone. Files stay on this PC.</p>
 <div id="drop">Drop <b>.nam</b> files here, or click to choose them</div>
 <input id="pick" type="file" accept=".nam" multiple hidden>
 <div class="msg" id="msg"></div>
-<table><thead><tr><th>Order</th><th>Name on the phone</th><th>Capture</th><th>Full</th><th>Lite</th><th></th></tr></thead>
+<table><thead><tr><th>Order</th><th>Name on the phone</th><th>Capture</th><th>Full</th><th>Lite</th><th>Send now</th><th></th></tr></thead>
 <tbody id="list"></tbody></table>
 <div class="bar"><button id="build" class="main">Build image</button><button id="boot">Boot on phone</button>
 <span class="count" id="count"></span></div>
 <div class="steps" id="state"></div>
 <pre id="out" hidden></pre>
+<h2>Phone over Bluetooth</h2>
+<p class="sub">While the amp plays: send a tone without rebuilding (it stays until the phone powers off), switch tones,
+set the controls. After each phone boot press <b>Pair</b> once (the phone forgets pairings when it powers off).</p>
+<div class="bar" style="margin-top:6px"><button id="pair">Pair</button><button id="refresh">Refresh</button>
+<span class="meta" id="pstate">Not checked yet.</span></div>
+<table id="ptab" hidden><tbody id="plist"></tbody></table>
+<div class="bar" id="pctl" hidden>
+ <label>GAIN <input type="number" id="c_gain" step="3" style="width:4.5em"></label>
+ <label>GATE <input type="number" id="c_gate" step="2" style="width:4.5em"></label>
+ <label>VOL <input type="number" id="c_vol" step="3" style="width:4.5em"></label>
+ <label>TRACK <input type="number" id="c_track" step="3" style="width:4.5em"></label>
+ <button id="cset">Set</button><span class="meta">dB; GATE / TRACK below their range = off</span></div>
 </main><script>
 const H={'X-Tonemgr':'1'};let tones=[],max=14;
 const $=id=>document.getElementById(id);
@@ -318,7 +382,10 @@ function draw(){const b=$('list');b.innerHTML='';let n=0;
   tr.innerHTML=`<td><button data-up ${i?'':'disabled'}>▲</button> <button data-dn ${i<tones.length-1?'':'disabled'}>▼</button></td>
   <td><input type="text" maxlength="18" value="${esc(t.name)}"></td>
   <td><div>${esc(t.gear||t.file)}</div><div class="meta">${esc(t.by)}${t.loudness!=null?' · '+t.loudness.toFixed(1)+' dB loudness':''}</div></td>
-  <td>${box('full')}</td><td>${box('lite')}</td><td><button data-del title="Remove from the library">✕</button></td>`;
+  <td>${box('full')}</td><td>${box('lite')}</td>
+  <td>${t.sizes.map(s=>`<button data-send="${s}" title="Send A2-${s} to the playing amp over Bluetooth and switch to it">${s}</button>`).join(' ')}</td>
+  <td><button data-del title="Remove from the library">✕</button></td>`;
+  tr.querySelectorAll('[data-send]').forEach(x=>x.onclick=()=>phone('/api/phone/send',{id:t.id,size:x.dataset.send},'Sending '+t.name+' ('+x.dataset.send+')…'));
   tr.querySelector('input[type=text]').onchange=async e=>{const r=await api('/api/update',{id:t.id,name:e.target.value});t.name=r.tone.name;e.target.value=t.name};
   tr.querySelectorAll('input[type=checkbox]').forEach(c=>c.onchange=async()=>{
    const use=[...tr.querySelectorAll('input[type=checkbox]:checked')].map(x=>x.dataset.s);const r=await api('/api/update',{id:t.id,use});t.use=r.tone.use;draw()});
@@ -343,6 +410,22 @@ let timer;async function poll(){clearTimeout(timer);const s=await (await fetch('
  const o=(s.kind?`[${s.kind}${s.running?' running':' done, rc '+s.rc}]\n`+s.out.split('\n').slice(-25).join('\n'):'')+(s.log_tail?'\n[phone]\n'+s.log_tail:'');
  $('out').hidden=!o;$('out').textContent=o;$('out').scrollTop=1e9;
  if(s.running||s.log_running)timer=setTimeout(poll,1500)}
+let ph=null,busy=false;
+async function phone(p,body,what){if(busy)return;busy=true;document.querySelectorAll('[data-send],#pair,#refresh,#cset').forEach(b=>b.disabled=true);
+ $('pstate').textContent=what||'…';$('pstate').className='meta';
+ try{const j=await api(p,body);if(j.error){$('pstate').textContent=j.error;$('pstate').className='meta err'}
+  else if(j.status)showPhone(j.status);else{$('pstate').textContent=(j.log||[]).join('. ')||'Done.';$('pstate').className='meta ok';busy=false;return phone('/api/phone/status',{},'Reading the phone…')}}
+ catch(e){$('pstate').textContent=e.message;$('pstate').className='meta err'}
+ busy=false;document.querySelectorAll('[data-send],#pair,#refresh,#cset').forEach(b=>b.disabled=false)}
+function showPhone(s){ph=s;const db=v=>v==-99?'off':(v>0?'+':'')+v+' dB';
+ $('pstate').textContent=(s.playing?'Playing':'Connected, amp not playing yet (plug in the AB13X)')+' · Bluetooth audio '+s.bt+(s.loading?' · switching…':'')+(s.load_failed?' · the last switch failed':'');
+ $('pstate').className='meta ok';$('ptab').hidden=false;$('pctl').hidden=!s.playing;
+ $('plist').innerHTML=s.captures.map((c,i)=>`<tr class="${i==s.current?'cur':''}"><td>${i+1}</td><td>${esc(c.name)}</td><td class="meta">${(c.size/1024).toFixed(0)} KB${c.uploaded?' · sent over Bluetooth':''}</td><td>${i==s.current?'playing':`<button data-sel="${i}">Play</button>`}</td></tr>`).join('');
+ document.querySelectorAll('[data-sel]').forEach(b=>b.onclick=()=>phone('/api/phone/select',{index:+b.dataset.sel},'Switching…'));
+ for(const k of ['gain','gate','vol','track'])$('c_'+k).value=s[k]}
+$('pair').onclick=()=>phone('/api/phone/pair',{},'Pairing (up to ~40 s)…');
+$('refresh').onclick=()=>phone('/api/phone/status',{},'Reading the phone…');
+$('cset').onclick=()=>phone('/api/phone/set',Object.fromEntries(['gain','gate','vol','track'].map(k=>[k,+$('c_'+k).value])),'Setting…');
 load();poll();
 </script></body></html>
 '''

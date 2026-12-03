@@ -56,6 +56,7 @@ static struct {
 	uint32_t in_hold_t, out_hold_t, lim_t, gate_t;
 	int bypass_drawn, stopping;
 	uint32_t loading;			/* the engine load request in flight, 0 = none */
+	uint32_t n_drawn, seq_drawn;		/* nmodels / remote_seq the screen shows */
 } m;
 
 /* -dBFS of a peak (0..32767), 1 dB steps, 0..120 */
@@ -214,6 +215,8 @@ static void status(struct ui_shared *u)
 	uint32_t st = u->bt_state < 4 ? u->bt_state : 0;
 	p = b;
 	memcpy(p, bts[st], strlen(bts[st])), p += strlen(bts[st]);
+	if (u->bt_pc && st != 1)
+		memcpy(p, " +PC", 4), p += 4;
 	if (st == 3) {
 		p = utoa(p, u->bt_rate / 1000, 1);
 		*p++ = '.';
@@ -341,11 +344,26 @@ static int ctl_tap(struct ui_shared *u, const struct touch_point *p)
 	return 0;
 }
 
+/* switch to capture k: stage it for the engine (non-cacheable), then request the load */
+static void select_model(struct ui_shared *u, uint32_t k)
+{
+	u->model_idx = k;
+	draw_model(u, "LOADING...");
+	memcpy((void *)(ENG_NC_PA + ENG_STAGE_OFF), u->model_data[k], u->model_len[k]);
+	EXC->load_len = u->model_len[k];
+	dsb();
+	m.loading = EXC->load_req + 1;
+	EXC->load_req = m.loading;
+	dsb();
+	u->remote_load = 1;
+}
+
 int ui_job(void *arg)
 {
 	struct ui_shared *u = arg;
 	memset(&m, 0, sizeof(m));
 	ui_draw_all(u);
+	m.n_drawn = u->nmodels, m.seq_drawn = u->remote_seq;
 	u->started = 1;
 	uint64_t t0 = ticks(), t_met = 0, t_stat = 0;
 	int prev = 0;
@@ -367,16 +385,7 @@ int ui_job(void *arg)
 					   (hit_rect(&p[0], BTN_X, MODEL_Y, SEL_W, MODEL_H) ||
 					    hit_rect(&p[0], BTN_X + BTN_W - SEL_W, MODEL_Y, SEL_W, MODEL_H))) {
 					int d = p[0].x < BTN_X + BTN_W / 2 ? -1 : 1;
-					uint32_t k = (u->model_idx + u->nmodels + (uint32_t)d) % u->nmodels;
-					u->model_idx = k;
-					draw_model(u, "LOADING...");
-					/* stage it for the engine (non-cacheable), then request the load */
-					memcpy((void *)(ENG_NC_PA + ENG_STAGE_OFF), u->model_data[k], u->model_len[k]);
-					EXC->load_len = u->model_len[k];
-					dsb();
-					m.loading = EXC->load_req + 1;
-					EXC->load_req = m.loading;
-					dsb();
+					select_model(u, (u->model_idx + u->nmodels + (uint32_t)d) % u->nmodels);
 				} else {
 					ctl_tap(u, &p[0]);
 				}
@@ -384,9 +393,27 @@ int ui_job(void *arg)
 			if (n >= 0)
 				prev = n;
 		}
+		if (u->remote_sel && !m.loading && !m.stopping) {	/* the PC asked for a capture */
+			uint32_t k = u->remote_sel - 1;
+			u->remote_sel = 0;
+			if (k < u->nmodels)
+				select_model(u, k);
+		}
+		if (u->nmodels != m.n_drawn && !m.loading) {	/* the PC added a capture */
+			char b[32];
+			m.n_drawn = u->nmodels;
+			model_line(u, b, EXC->kind);
+			draw_model(u, b);
+		}
+		if (u->remote_seq != m.seq_drawn) {	/* the PC changed controls */
+			m.seq_drawn = u->remote_seq;
+			for (unsigned c = 0; c < NCTL; c++)
+				draw_ctl(u, c);
+		}
 		if (m.loading && EXC->load_done == m.loading) {	/* the engine finished the switch */
 			char b[32];
 			m.loading = 0;
+			u->remote_load = EXC->namb_status == 0 ? 2 : 3;
 			if (EXC->namb_status == 0) {
 				u->model_loads++;
 				model_line(u, b, EXC->kind);

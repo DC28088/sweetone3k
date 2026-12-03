@@ -1059,3 +1059,21 @@ per second: WRITES 399-400 throughout, LOOP-MAX 3-4 ms, TRIM 0 except one second
   underruns over ~9.3 min of music; the clock servo stays within +-610 ppm (about 1 cent).
 - 123 glitches in 13 min (the previous models run: 322 in ~6 min); single padded periods, mostly at playback starts.
 - 1 SBC frame failed to decode in 192212 (skipped).
+
+## 2026-12-03: C1 `passthru` run 1: the PC controls the playing amp over Bluetooth
+
+Image `50afdd6e…`: B3 + the control channel (L2CAP PSM 0x1001, encrypted links only; `docs/03-bt-control.md`).
+The USER's music phone connected first; the PC (Fedora, BlueZ 5.84, Intel adapter) paired with `tools/btctl.py pair`
+while the amp was DISCOVERABLE, then the USER started playing. OBSERVED on the PC (addresses masked):
+
+```text
+btctl.py pair    -> removed the old pairing / scanning ... / paired with SWEETONE3K
+btctl.py status  -> playing, Bluetooth audio connected; GAIN +18 dB, GATE -68 dB, VOL -12 dB, TRACK -6 dB; 4 captures
+btctl.py put full.namb --name "VOX AC30 BT" --select
+                 -> sent 49080 bytes in 0.9 s as capture 5; now playing capture 5 (uploaded)
+btctl.py set --track -3   -> TRACK -3 dB
+btctl.py select 1         -> back on VOX AC30 EDGE
+```
+
+- Pairing (Just Works), encryption and the control channel worked on the first attempt; upload ~55 KB/s.
+- The phone's own log (PC CONTROL line, glitches during the upload) was not yet received when this was written.

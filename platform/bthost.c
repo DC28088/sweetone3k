@@ -15,7 +15,7 @@
 #define PSM_AVDTP	0x0019u
 #define SEID		1u
 
-enum { K_NONE, K_SDP, K_SIG, K_MEDIA };
+enum { K_NONE, K_SDP, K_SIG, K_MEDIA, K_CTL };
 enum { S_IDLE, S_CONFIGURED, S_OPEN, S_STREAMING };
 
 struct link {
@@ -24,6 +24,7 @@ struct link {
 	uint8_t addr[6];
 	uint8_t rx[4 + L2_MTU + 64];
 	unsigned have, need;
+	int encrypted;
 };
 
 struct chan {
@@ -44,13 +45,15 @@ static bthost_media_fn media_fn;
 static struct bthost_sbc_cfg cfg;
 static uint8_t codec[4];			/* the SBC information element the source set */
 static int sep_state = S_IDLE;
-static int sig_ch = -1, media_ch = -1;
+static int sig_ch = -1, media_ch = -1, ctl_ch = -1;
+static bthost_ctl_fn ctl_fn;
 static uint16_t last_seq;
 static int seq_valid;
 
 const struct bthost_stats *bthost_stats(void) { return &hs; }
 const struct bthost_sbc_cfg *bthost_config(void) { return &cfg; }
 void bthost_on_media(bthost_media_fn fn) { media_fn = fn; }
+void bthost_on_ctl(bthost_ctl_fn fn) { ctl_fn = fn; }
 int bthost_streaming(void) { return sep_state == S_STREAMING; }
 int bthost_connected(void)
 {
@@ -161,6 +164,8 @@ static void chan_free(int c)
 {
 	if (c == sig_ch)
 		sig_ch = -1, sep_state = S_IDLE;
+	if (c == ctl_ch)
+		ctl_ch = -1;
 	if (c == media_ch) {
 		media_ch = -1;
 		if (sep_state > S_CONFIGURED)
@@ -525,7 +530,15 @@ static void sig_rx(int li, const uint8_t *d, unsigned len)
 		switch (code) {
 		case 0x02: {				/* Connection Request: psm, scid */
 			uint16_t psm = le16(p), scid = le16(p + 2);
-			int c = -1, kind = psm == PSM_SDP ? K_SDP : psm == PSM_AVDTP ? (sig_ch < 0 ? K_SIG : K_MEDIA) : K_NONE;
+			int c = -1, kind = psm == PSM_SDP ? K_SDP : psm == PSM_AVDTP ? (sig_ch < 0 ? K_SIG : K_MEDIA) :
+				psm == BTHOST_PSM_CTL ? K_CTL : K_NONE;
+			if (kind == K_CTL && (!links[li].encrypted || ctl_ch >= 0)) {
+				put16(r, 0), put16(r + 2, scid);
+				put16(r + 4, ctl_ch >= 0 ? 0x0004 : 0x0003), put16(r + 6, 0);	/* no resources / security block */
+				sig_send(li, 0x03, id, r, 8);
+				hs.ctl_refused++;
+				break;
+			}
 			for (int i = 0; kind != K_NONE && i < MAX_CH && c < 0; i++)
 				if (!chans[i].used)
 					c = i;
@@ -542,12 +555,14 @@ static void sig_rx(int li, const uint8_t *d, unsigned len)
 				sig_ch = c;
 			else if (kind == K_MEDIA)
 				media_ch = c;
+			else if (kind == K_CTL)
+				ctl_ch = c, hs.ctl_opens++;
 			put16(r, chans[c].lcid), put16(r + 4, 0);
 			sig_send(li, 0x03, id, r, 8);
 			send_config_req(c);
 			hs.l2cap_open++;
 			BT_LOG("BT L2CAP: %s CHANNEL OPEN (PSM %x)\n", kind == K_SDP ? "SDP" : kind == K_SIG ? "AVDTP SIGNALING" :
-				"AVDTP MEDIA", psm);
+				kind == K_CTL ? "CONTROL" : "AVDTP MEDIA", psm);
 			break;
 		}
 		case 0x04: {				/* Configuration Request: dcid, flags, options */
@@ -627,6 +642,11 @@ static void l2_rx(int li, const uint8_t *d, unsigned len)
 		avdtp_rx(c, p, n);
 	else if (chans[c].kind == K_MEDIA)
 		media_rx(p, n);
+	else if (chans[c].kind == K_CTL) {
+		hs.ctl_rx++;
+		if (ctl_fn)
+			ctl_fn(p, n);
+	}
 }
 
 static void acl_rx(const uint8_t *pkt, unsigned n)
@@ -751,9 +771,13 @@ static void event(const uint8_t *e, unsigned n)
 	case 0x06:
 		BT_LOG("BT AUTHENTICATION COMPLETE: STATUS %x\n", p[0]);
 		break;
-	case 0x08:
+	case 0x08: {					/* Encryption Change: status, handle, enabled */
+		int li = link_of_handle(le16(p + 1) & 0x0fff);
+		if (li >= 0)
+			links[li].encrypted = p[0] == 0 && p[3] != 0;
 		BT_LOG("BT ENCRYPTION %s: STATUS %x\n", p[3] ? "ON" : "OFF", p[0]);
 		break;
+	}
 	case 0x12:
 		BT_LOG("BT ROLE CHANGE: STATUS %x, NOW %s\n", p[0], p[7] ? "PERIPHERAL" : "CENTRAL");
 		break;
@@ -805,6 +829,22 @@ int bthost_init(const char *name)
 	int r7 = cmd(0x0c1a, &scan, 1);				/* Write_Scan_Enable: inquiry + page */
 	BT_LOG("BT HOST: EVENT MASK %d NAME %d CLASS %d SSP %d POLICY %d EIR %d SCAN %d\n", r1, r2, r3, r4, r5, r6, r7);
 	return r1 || r2 || r3 || r4 || r7 ? -2 : 0;
+}
+
+int bthost_ctl_open(void) { return ctl_ch >= 0 && chans[ctl_ch].cfg_in && chans[ctl_ch].cfg_out; }
+
+unsigned bthost_ctl_mtu(void)
+{
+	unsigned m = ctl_ch >= 0 ? chans[ctl_ch].rmtu : 0;
+	return m > L2_MTU ? L2_MTU : m;
+}
+
+int bthost_ctl_send(const uint8_t *msg, unsigned len)
+{
+	if (!bthost_ctl_open() || len > bthost_ctl_mtu())
+		return -1;
+	hs.ctl_tx++;
+	return l2_send(chans[ctl_ch].li, chans[ctl_ch].rcid, msg, len);
 }
 
 /* drop every link (the source sees a clean disconnection, not a timeout) and stop being discoverable */

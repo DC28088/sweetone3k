@@ -256,6 +256,201 @@ static void bt_media(const uint8_t *sbc, unsigned len, unsigned frames, uint32_t
 	a->pkt_head = h + 1;
 }
 
+/* ---- PC control over Bluetooth (C1; protocol: docs/03-bt-control.md). Runs on the Bluetooth core. ---- */
+#define CTL_RAM_OFF	0x1000000u		/* uploaded captures: UI_MODELS slots of ENG_STAGE_MAX (NC region) */
+#define CTL_RX_OFF	0x1400000u		/* the upload being received */
+#define CTL_VER		1
+#define CTL_NAME_MAX	23		/* model_name[24]; tonemgr names are <= 18 + " LITE" */
+#define CTL_RAM(k)	((uint8_t *)(ENG_NC_PA + CTL_RAM_OFF + (uint64_t)(k) * ENG_STAGE_MAX))
+enum { CTL_HELLO = 1, CTL_PUT_BEGIN, CTL_PUT_DATA, CTL_PUT_END, CTL_SELECT, CTL_SET };
+enum { CS_OK, CS_BAD, CS_NOT_PLAYING, CS_TOO_BIG, CS_OFFSET, CS_CRC, CS_NOT_NAMB, CS_FULL, CS_NO_UPLOAD };
+static struct {
+	uint32_t len, got, active;
+	char name[24];
+	uint32_t puts, fails;
+} up;
+static uint8_t ctl_buf[700];
+
+static uint32_t rd_le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static void wr_le32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24); }
+
+static uint32_t crc32_bytes(const volatile uint8_t *p, uint32_t n)	/* zlib's CRC-32 */
+{
+	uint32_t c = 0xffffffffu;
+	for (uint32_t i = 0; i < n; i++) {
+		c ^= p[i];
+		for (int k = 0; k < 8; k++)
+			c = c >> 1 ^ (0xedb88320u & (0u - (c & 1)));
+	}
+	return ~c;
+}
+
+static int ram_slot_of(uint32_t i)			/* which upload slot capture i lives in, or -1 (payload) */
+{
+	uintptr_t d = (uintptr_t)ui.model_data[i], b = (uintptr_t)CTL_RAM(0);
+	return d >= b && d < b + (uintptr_t)UI_MODELS * ENG_STAGE_MAX ? (int)((d - b) / ENG_STAGE_MAX) : -1;
+}
+
+/* status: version, flags (1 playing, 2 loading, 4 last load failed), captures, current, engine kind, gain, gate,
+ * vol, track (signed dB), Bluetooth state, then each capture: name length, name, flags (1 = uploaded), size */
+static unsigned ctl_status(uint8_t *o, unsigned max)
+{
+	unsigned n = 0;
+	o[n++] = CTL_VER;
+	o[n++] = (uint8_t)((ui.run ? 1 : 0) | (ui.remote_sel || ui.remote_load == 1 ? 2 : 0) | (ui.remote_load == 3 ? 4 : 0));
+	o[n++] = (uint8_t)ui.nmodels, o[n++] = (uint8_t)ui.model_idx, o[n++] = (uint8_t)EXC->kind;
+	o[n++] = (uint8_t)(int8_t)ui.gain_db, o[n++] = (uint8_t)(int8_t)ui.gate_db, o[n++] = (uint8_t)(int8_t)ui.vol_db;
+	o[n++] = (uint8_t)(int8_t)ui.trk_db, o[n++] = (uint8_t)A2->state;
+	for (uint32_t i = 0; i < ui.nmodels && i < UI_MODELS; i++) {
+		unsigned l = (unsigned)strlen((const char *)ui.model_name[i]);
+		if (n + 6 + l > max)
+			break;
+		o[n++] = (uint8_t)l;
+		memcpy(o + n, (const void *)ui.model_name[i], l), n += l;
+		o[n++] = ram_slot_of(i) >= 0;
+		wr_le32(o + n, ui.model_len[i]), n += 4;
+	}
+	return n;
+}
+
+static int32_t clamp_db(int32_t v, int32_t lo, int32_t hi, int32_t off)
+{
+	if (off && v < lo)			/* below the range: OFF (as one tap below the lowest step) */
+		return off;
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
+static void bt_ctl(const uint8_t *m, unsigned n)
+{
+	unsigned mtu = bthost_ctl_mtu();
+	if (n < 2 || mtu < 16)
+		return;
+	uint8_t cmd = m[0], seq = m[1], st = CS_OK;
+	const uint8_t *p = m + 2;
+	unsigned pn = n - 2, rn = 0;
+	uint8_t *r = ctl_buf + 3;			/* reply payload */
+	unsigned rmax = (mtu < sizeof(ctl_buf) ? mtu : sizeof(ctl_buf)) - 3;
+	int playing = ui.run && !ui.exited;
+	switch (cmd) {
+	case CTL_HELLO:
+		rn = ctl_status(r, rmax);
+		break;
+	case CTL_PUT_BEGIN:			/* total length u32, name */
+		if (!playing)
+			st = CS_NOT_PLAYING;
+		else if (pn < 5 || pn - 4 > CTL_NAME_MAX)
+			st = CS_BAD;
+		else if (rd_le32(p) > ENG_STAGE_MAX || rd_le32(p) < 64)
+			st = CS_TOO_BIG;
+		else {
+			up.len = rd_le32(p), up.got = 0, up.active = 1;
+			unsigned l = pn - 4;
+			for (unsigned i = 0; i < l; i++) {	/* the screen font: upper case, '_' as a space */
+				char c = (char)p[4 + i];
+				up.name[i] = c >= 'a' && c <= 'z' ? (char)(c - 32) : c == '_' ? ' ' : c < 32 || c > 126 ? '?' : c;
+			}
+			up.name[l] = 0;
+		}
+		break;
+	case CTL_PUT_DATA:			/* offset u32, bytes */
+		if (!up.active)
+			st = CS_NO_UPLOAD;
+		else if (pn < 4 || rd_le32(p) != up.got)
+			st = CS_OFFSET;
+		else if (up.got + (pn - 4) > up.len)
+			st = CS_TOO_BIG;
+		else {
+			memcpy((void *)(ENG_NC_PA + CTL_RX_OFF + up.got), p + 4, pn - 4);
+			up.got += pn - 4;
+		}
+		wr_le32(r, up.got), rn = 4;
+		break;
+	case CTL_PUT_END: {			/* CRC-32 of the whole file */
+		const volatile uint8_t *rx = (const volatile uint8_t *)(ENG_NC_PA + CTL_RX_OFF);
+		int slot = -1;
+		uint32_t idx = ui.nmodels;
+		if (!up.active)
+			st = CS_NO_UPLOAD;
+		else if (pn < 4 || up.got != up.len)
+			st = CS_OFFSET;
+		else if (crc32_bytes(rx, up.len) != rd_le32(p))
+			st = CS_CRC;
+		else if (rd_le32((const uint8_t *)rx) != 0x4e414d42u)	/* "NAMB" (the engine checks the rest) */
+			st = CS_NOT_NAMB;
+		else if (!playing)
+			st = CS_NOT_PLAYING;
+		if (st == CS_OK) {
+			for (uint32_t i = 0; i < ui.nmodels; i++)	/* same name, uploaded before: replace it */
+				if (ram_slot_of(i) >= 0 && !strcmp((const char *)ui.model_name[i], up.name))
+					idx = i, slot = ram_slot_of(i);
+			if (slot < 0) {
+				for (int s = 0; s < (int)UI_MODELS && slot < 0; s++) {
+					int used = 0;
+					for (uint32_t i = 0; i < ui.nmodels; i++)
+						used |= ram_slot_of(i) == s;
+					if (!used)
+						slot = s;
+				}
+				if (ui.nmodels >= UI_MODELS || slot < 0)
+					st = CS_FULL;
+			}
+		}
+		if (st == CS_OK) {
+			memcpy(CTL_RAM(slot), (const void *)rx, up.len);
+			ui.model_len[idx] = up.len;
+			if (idx == ui.nmodels) {
+				memcpy((void *)ui.model_name[idx], up.name, sizeof(up.name));
+				ui.model_data[idx] = CTL_RAM(slot);
+				dsb();
+				ui.nmodels = idx + 1;
+			}
+			up.puts++;
+			r[0] = (uint8_t)idx, rn = 1;
+		} else
+			up.fails++;
+		up.active = 0;
+		break;
+	}
+	case CTL_SELECT:			/* capture index */
+		if (!playing)
+			st = CS_NOT_PLAYING;
+		else if (pn < 1 || p[0] >= ui.nmodels)
+			st = CS_BAD;
+		else {
+			ui.remote_load = 1;
+			dsb();
+			ui.remote_sel = p[0] + 1u;
+		}
+		break;
+	case CTL_SET:				/* gain, gate, vol, track: signed dB, 127 = unchanged */
+		if (!playing)
+			st = CS_NOT_PLAYING;
+		else if (pn < 4)
+			st = CS_BAD;
+		else {
+			int8_t v[4] = { (int8_t)p[0], (int8_t)p[1], (int8_t)p[2], (int8_t)p[3] };
+			if (v[0] != 127)
+				ui.gain_db = clamp_db(v[0], UI_GAIN_MIN, UI_GAIN_MAX, 0);
+			if (v[1] != 127)
+				ui.gate_db = clamp_db(v[1], UI_GATE_MIN, UI_GATE_MAX, UI_GATE_OFF);
+			if (v[2] != 127)
+				ui.vol_db = clamp_db(v[2], UI_VOL_MIN, UI_VOL_MAX, 0);
+			if (v[3] != 127)
+				ui.trk_db = clamp_db(v[3], UI_TRK_MIN, UI_TRK_MAX, UI_TRK_OFF);
+			dsb();
+			ui.remote_seq++;
+		}
+		break;
+	default:
+		st = CS_BAD;
+		break;
+	}
+	if (cmd != CTL_HELLO && st == CS_OK && cmd != CTL_PUT_DATA && cmd != CTL_PUT_END)
+		rn = ctl_status(r, rmax);	/* SELECT / SET / PUT_BEGIN answer with the new state */
+	ctl_buf[0] = (uint8_t)(cmd | 0x80), ctl_buf[1] = seq, ctl_buf[2] = st;
+	bthost_ctl_send(ctl_buf, 3 + rn);
+}
+
 static int bt_job(void *arg)
 {
 	(void)arg;
@@ -269,6 +464,7 @@ static int bt_job(void *arg)
 			a->epoch++;
 		}
 		a->state = bthost_streaming() ? BTS_STREAMING : bthost_connected() ? BTS_CONNECTED : BTS_WAITING;
+		a->ctl_open = (uint32_t)bthost_ctl_open();
 	}
 	bthost_shutdown();
 	a->state = BTS_OFF;
@@ -293,6 +489,7 @@ static int pt_bt_start(void)
 	if (bthost_init("SWEETONE3K"))
 		return -202;
 	bthost_on_media(bt_media);
+	bthost_on_ctl(bt_ctl);
 	A2->state = BTS_WAITING;
 	bt_quiet = 1;
 	bt_run = 1;
@@ -738,6 +935,7 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 			ui.bt_rate = A2->dec_rate ? A2->dec_rate : A2->rate;
 			ui.trk_pk = lv_trk > 32767 ? 32767 : lv_trk;
 			ui.trk_drops = A2->trk_underruns;
+			ui.bt_pc = A2->ctl_open;
 			lv_trk = 0;
 		}
 		if (ms_since(t_otg) >= 20) {
@@ -992,6 +1190,8 @@ out_off:
 			"%u STARTS, %u SUSPENDS; MEDIA %u PACKETS, %u LOST, %u BAD, %u NOT QUEUED\n", bt_rc, BT_CORE, btjob_rc,
 			h->connections, h->pairings, h->pair_fail, h->avdtp_cmds, h->starts, h->suspends, h->media_pkts,
 			h->media_lost, h->media_bad, a->pkt_dropped);
+		kprintf("PC CONTROL: %u CHANNELS OPENED (%u REFUSED), %u MESSAGES IN, %u OUT; %u CAPTURES UPLOADED, %u UPLOADS "
+			"FAILED\n", h->ctl_opens, h->ctl_refused, h->ctl_rx, h->ctl_tx, up.puts, up.fails);
 		kprintf("TRACK: DECODED %u SBC FRAMES (%u ERRORS, %u PCM OVERRUNS) AT %u HZ, %u CH, SLOWEST PACKET %lu US; "
 			"%u STARTS, %u UNDERRUNS, %u RESYNCS, %u FRAMES OUT (ENGINE CORE); SERVO %d..%d PPM (NOW %d); TRACK LEVEL "
 			"%d DB\n", a->dec_frames, a->dec_errors, a->pcm_overrun, a->dec_rate, a->dec_channels,

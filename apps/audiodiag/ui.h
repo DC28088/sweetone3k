@@ -25,6 +25,11 @@ struct ui_shared {
 	volatile uint32_t bt_state, bt_rate;	/* Bluetooth: BTS_* (a2dp.h), the stream's sample rate */
 	volatile uint32_t trk_pk;		/* backing track peak |sample| of the last ~20 ms */
 	volatile uint32_t trk_drops;		/* track underruns (the source fell behind or paused) */
+	volatile uint32_t bt_pc;		/* the PC's control channel is open */
+	/* Bluetooth core (PC control) -> UI */
+	volatile uint32_t remote_sel;		/* capture index + 1 to switch to (the UI stages it), 0 = none */
+	volatile uint32_t remote_seq;		/* +1 when the PC changed a control (the UI redraws them) */
+	volatile uint32_t remote_load;		/* UI -> PC: last switch result: 0 none, 1 loading, 2 ok, 3 failed */
 	/* UI -> cpu0 */
 	volatile uint32_t bypass;		/* 1: clean (engine skipped) */
 	volatile int32_t gain_db;		/* drive into the model (also the clean level in bypass), UI_GAIN_* */

@@ -16,15 +16,23 @@ struct bthost_sbc_cfg {
 struct bthost_stats {
 	unsigned connections, disconnections, pairings, pair_fail, keys_given, keys_missing, l2cap_open, sdp_requests,
 		 avdtp_cmds, avdtp_rejects, starts, suspends, media_pkts, media_frames, media_bytes, media_lost,
-		 media_bad, last_seq;
+		 media_bad, last_seq, ctl_opens, ctl_refused, ctl_rx, ctl_tx;
 };
 
 typedef void (*bthost_media_fn)(const uint8_t *sbc, unsigned len, unsigned frames, uint32_t rtp_ts);
+/* the SWEETONE3K control channel: L2CAP PSM 0x1001, basic mode, accepted on encrypted (paired) links only; one
+ * message per SDU (see docs/03-bt-control.md) */
+#define BTHOST_PSM_CTL	0x1001u
+typedef void (*bthost_ctl_fn)(const uint8_t *msg, unsigned len);
 
 int bthost_init(const char *name);		/* after bt_setup: name, class, SSP, event mask, EIR, scan on */
 void bthost_poll(void);
 void bthost_shutdown(void);			/* disconnect all, scan off */
 void bthost_on_media(bthost_media_fn fn);
+void bthost_on_ctl(bthost_ctl_fn fn);
+int bthost_ctl_open(void);			/* a control channel is configured both ways */
+int bthost_ctl_send(const uint8_t *msg, unsigned len);	/* 0 = sent; len <= bthost_ctl_mtu() */
+unsigned bthost_ctl_mtu(void);
 int bthost_streaming(void);			/* 1 while the source has the stream started */
 int bthost_connected(void);
 const struct bthost_sbc_cfg *bthost_config(void);	/* the configuration the source chose */

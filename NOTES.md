@@ -72,8 +72,15 @@ manager's library), `local/logs/` (device logs: raw, keep local), `local/ref/` (
   grainy + slow: the resampler on cpu0 (uncached) starved the DSP. Fixed in `48aefecf…`: resampler + servo on the
   engine core, cpu0 only mixes; GATE default -56.
 - passthru B3 run 2 (`48aefecf…`): USER "perfect"; 13 min, track 0 underruns / 0 resyncs, servo +-610 ppm.
-- Next action (proposed, waiting for the USER): C1 = PC control over Bluetooth: an L2CAP control channel on the
-  phone (encrypted links only) for list / upload .namb / select / set controls, `tools/btctl.py` (stdlib
-  AF_BLUETOOTH L2CAP socket) and a "Send to phone" button in tools/tonemgr.py. Then link-key persistence.
+- B3 + noise fix committed/pushed: `2d0b3ed`.
+- C1 (PC control over Bluetooth) WORKS (run 1, 2026-12-03, PC side; phone log `local/logs/passthru-c1-1.txt` pending): L2CAP PSM 0x1001 on encrypted
+  links (`bthost.c`), commands in `passthru.c` `bt_ctl` on the BT core (HELLO / PUT_* / SELECT / SET; protocol in
+  `docs/03-bt-control.md`), uploads into 16 RAM slots in the NC region, UI core performs remote switches/redraws.
+  PC: `tools/btctl.py` (pair / status / put / select / set; stdlib AF_BLUETOOTH) and a "Phone over Bluetooth"
+  panel + "Send now" buttons in tonemgr (restarted).
+- Next action: C2 = "Browse TONE3000" in tonemgr via TONE3000's official API (OAuth 2.0 + PKCE "Select" flow,
+  architecture=2 (A2), GET /api/v1/models?tone_id=..., model_url with the Bearer token). USER approved 2026-12-03.
+  Needs the USER's publishable key from their TONE3000 settings; tokens in local/ only. Terms forbid scripted bulk
+  downloading: one user-picked tone per request only. Read https://www.tone3000.com/api/terms first.
 - Also open: the de-click change (first in `24ea25d1`) is first heard in this run too; T2 (tones over USB at boot); a licence
   for this repository (none yet); permission to adapt ios-sweet's unlicensed code (so far re-implemented).

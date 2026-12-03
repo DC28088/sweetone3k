@@ -22,6 +22,7 @@ struct a2dp_ex {
 	/* Bluetooth core -> engine, cpu0, UI */
 	volatile uint32_t pkt_head, rate, epoch, state;	/* epoch: +1 per AVDTP START (the decoder restarts) */
 	volatile uint32_t pkt_dropped;			/* packets the engine had no slot for */
+	volatile uint32_t ctl_open;			/* the PC's control channel is open */
 	/* engine -> cpu0 */
 	volatile uint32_t pkt_tail, pcm_head;
 	volatile uint32_t dec_frames, dec_errors, pcm_overrun, dec_max_ticks, dec_rate, dec_channels;
