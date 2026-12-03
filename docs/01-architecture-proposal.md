@@ -193,6 +193,24 @@ the LPASS rate.
 
 The USB track (5a) and the playback track (5b/6) are independent and can alternate between boots.
 
+### 7.1 Added 2026-12-03 (USER: "now we gotta add bluetooth (or wifi), then an interface for nam2namb.py and for adding tones to the phone"; both tracks in parallel)
+
+| # | Milestone | Exit criterion |
+| --- | --- | --- |
+| T1 | Tone manager on the PC (`tools/tonemgr.py`) | Drop a TONE3000 A2 `.nam` on the page, name it, choose Full/Lite and order, build and boot; the phone lists the tones in that order |
+| T2 | Tones over USB at boot | While the PC is still plugged in (before Phase B) the phone fetches the chosen `.namb` files over the USB link: adding a tone needs no rebuild |
+| B1 | `btdiag`: WCN3990 Bluetooth controller from bare metal | Rails, pins, QUP0 SE3 UART, power pulses, HCI Reset + Read Local Version answered, rampatch + NVM downloaded, BD address read |
+| B2 | BLE peripheral | Advertises; a PC (BlueZ) connects and reads a GATT characteristic |
+| B3 | Tones and controls over BLE | A `.namb` sent from the tone manager loads while playing; GAIN/GATE/VOL/capture readable and settable |
+
+Facts for B1 (OBSERVED working in ios-sweet's xnu patch 0154, which ports Bergamota's MIT WCN3990 code; re-implemented
+here like the touch driver, not copied): QUP0 SE3 GENI UART at 0x88c000 (GCC vote bit 13, CBCR 0x173c0, RCG 0x173c4),
+TLMM south GPIO 38-41, RPMh rails L10A (vdd-io), L1C (xtal), L2C (core), L10C (pa); power-off pulse at 2400 baud,
+power-on pulse at 115200, then HCI; firmware `crbtfw21.tlv` + `crnv21.bin` (from the phone's bluetooth partition,
+copied to `local/bt/`, gitignored). Never vote an RPMh rail off (an off vote also drops ABL's vote; ios-sweet boot
+0116hw panicked). Wi-Fi is not planned: on this SoC its firmware runs in the modem, and ios-sweet's attempt stopped
+at the modem's WLAN PD staying UNINIT. Tones sent over the air live in RAM only (nothing is written to storage).
+
 ## 8. Open questions
 
 1. **Licence for sweetone3k:** MIT recommended (fits TONE3000 and ios-flame), as long as no GPL driver code is copied.

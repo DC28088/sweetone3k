@@ -423,8 +423,10 @@ static void models_scan(void)
 				memcpy(o, "A2-FULL EXAMPLE", 16);
 			else if (!strcmp(nm, "a2lite.namb"))
 				memcpy(o, "A2-LITE EXAMPLE", 16);
-			else {				/* "m/My Capture.namb" -> "MY CAPTURE" */
+			else {				/* "m/07-my_capture.namb" -> "MY CAPTURE" */
 				const char *q = nm + (user ? 2 : 0);
+				if (q[0] >= '0' && q[0] <= '9' && q[1] >= '0' && q[1] <= '9' && q[2] == '-')
+					q += 3;		/* tonemgr's order prefix */
 				size_t k = 0, e = l - 5 - (size_t)(q - nm);
 				for (; k < e && k < sizeof(ui.model_name[0]) - 1; k++) {
 					char c = q[k];

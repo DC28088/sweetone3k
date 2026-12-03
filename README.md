@@ -18,6 +18,9 @@ Decided hardware: guitar via a USB-C audio plug (AB13X chip, UAC1) with the phon
 Build: `git submodule update --init`, then `make bootdiag` or `make enginetest` (needs `aarch64-linux-gnu-gcc`, `mkbootimg`, `python3` and the stock DTB at `local/stock-dtb`), then
 `fastboot boot build/<target>/boot.img`. `make test-host` renders the console font to `build/host/fb.png`.
 
+Tones: `python3 -I tools/tonemgr.py`, then open http://127.0.0.1:8730/ . Drop TONE3000 A2 `.nam` files there, name and
+order them, then Build and Boot. It uses `tools/nam2namb.py`, which also works on its own: `tools/nam2namb.py capture.nam local/models`.
+
 Live log: run `tools/usblog.py` on the PC (no sudo; it uses the NetworkManager profile `sweet-usb-log`), then
 `fastboot boot` an image that calls `usbnet_start()` (currently `audiodiag`). Logs are written to `local/logs/`.
 With `--reboot-when-done` the tool sends the phone back to fastboot after the test (hands-free test loop).

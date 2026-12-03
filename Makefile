@@ -133,8 +133,10 @@ SNS_ETC      = $(sort $(shell find $(SNS_DIR)/etc/sensors -type f 2>/dev/null))
 SNS_LIB      = $(sort $(shell find $(SNS_DIR)/lib/rfsa/adsp -type f 2>/dev/null))
 SNS_SPECS    = $(foreach f,$(SNS_ETC),$(patsubst $(SNS_DIR)/etc/sensors/%,s/%,$(f))=$(f)) \
 	$(foreach f,$(SNS_LIB),$(patsubst $(SNS_DIR)/lib/rfsa/adsp/%,d/%,$(f))=$(f))
-# NAM captures (.namb, A2-Full/A2-Lite): upstream's example as "a2full.namb", the user's own from local/models as "m/X".
+# NAM captures (.namb, A2-Full/A2-Lite): upstream's example as "a2full.namb", the user's own from local/models as "m/X"
+# (tools/tonemgr.py fills it as NN-NAME.namb; the folder itself is a prerequisite, so a removed capture rebuilds too).
 MODELS       = $(sort $(wildcard local/models/*.namb))
+MODELS_DIR   = $(wildcard local/models)
 MODEL_SPECS  = a2full.namb=$(ENGINE)/weights/a2full.namb a2lite.namb=$(ENGINE)/weights/a2lite.namb \
 	$(foreach f,$(MODELS),m/$(notdir $(f))=$(f))
 
@@ -154,7 +156,7 @@ $(AD)/Image: $(AD)/image.elf
 	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
 
 $(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES) $(SNS_ETC) $(SNS_LIB) $(ENGINE)/weights/a2full.namb \
-	$(ENGINE)/weights/a2lite.namb $(MODELS)
+	$(ENGINE)/weights/a2lite.namb $(MODELS) $(MODELS_DIR)
 	@test -f $(ADSP_FW)/adsp.mdt || { echo "error: $(ADSP_FW)/adsp.mdt missing (ADSP firmware, local only)" >&2; exit 1; }
 	@test -d $(SNS_DIR)/etc/sensors || echo "warning: $(SNS_DIR) missing: no sensor files, the ADSP's sensor PD will kill it after ~40 s" >&2
 	@mkdir -p $(dir $@)
