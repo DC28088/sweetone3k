@@ -13,9 +13,9 @@ Every fact below carries one of these labels:
 
 | Item | Finding |
 | --- | --- |
-| `DC28088/sweetone3k` | Public and **empty** (no commits, no default branch). Created 2026-12-01 15:41 UTC. Cloned to `/home/dan/sweetone3k`. VERIFIED HERE |
+| `DC28088/sweetone3k` | Public and **empty** (no commits, no default branch). Created 2026-12-01 15:41 UTC. Cloned to `~/sweetone3k`. VERIFIED HERE |
 | Contents before this audit | None: no README, build system, code or licence |
-| `DC28088/ios-sweet` | Used read-only. Local clone `/home/dan/ios-sweet`, `main` at `a669078`, 1089 commits. Its working tree has uncommitted user changes (`xnu/patches/0224-…`, `userspace-out/`, `--help`, `.claude/`). This project did not touch them. |
+| `DC28088/ios-sweet` | Used read-only. Local clone `~/ios-sweet`, `main` at `a669078`, 1089 commits. Its working tree has uncommitted user changes (`xnu/patches/0224-…`, `userspace-out/`, `--help`, `.claude/`). This project did not touch them. |
 | ios-sweet licence | **No LICENSE file** in ios-sweet. Its remotes are `dipa-studio/ios-sweet` (origin) and `DC28088/ios-sweet` (fork). See §7: code copied from it needs the copyright holder's permission. |
 
 ## 2. Inventory of ios-sweet (read-only reference)
