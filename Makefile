@@ -306,7 +306,7 @@ $(TD)/boot.img: $(TD)/Image $(BUILD)/ramdisk-empty.gz
 # ---- btdiag (B1): WCN3990 Bluetooth controller bring-up (firmware from local/bt, never in git) ----
 BTD     := $(BUILD)/btdiag
 BT_FW   ?= local/bt
-BTD_SRC := apps/btdiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/bt.c
+BTD_SRC := apps/btdiag/main.c $(PLATFORM_SRC) platform/smem.c platform/rpmh.c platform/bt.c platform/bthost.c
 BTD_OBJ := $(BTD)/start.o $(patsubst %.c,$(BTD)/%.o,$(BTD_SRC))
 
 $(BTD)/start.o: boot/start.S

@@ -24,7 +24,8 @@ engine on cpu6 -> WCD9375 headphone jack via the ADSP. Touch UI on cpu3.
 | Tone manager on the PC (`tools/tonemgr.py`) | Tested on the PC (upload, reject, rename, apply, build); page not yet used by the user |
 | Switch de-click (skip piled-up input, fade gaps) | Built into image `24ea25d1…`, NOT yet run on the phone |
 | Bluetooth B1: WCN3990 controller + firmware (`make btdiag`) | Works (2026-12-03, first try): BT 5.1 firmware, 3 Mbaud, in-band sleep |
-| Bluetooth B2-B3 (LE peripheral, tones/controls over BLE) | Not started |
+| Bluetooth B2: A2DP sink (pair, stream music; `make btdiag`) | Works (2026-12-03): 30 s of the user's music, 0 lost; recorded only, not played yet |
+| Bluetooth B3: decode SBC + mix the backing track into the headphones | Not started: waiting for the USER's decision on the SBC decoder (see handoff) |
 | Wi-Fi | Not planned for now: firmware runs in the modem; worked in ios-sweet (2026-10-25) only with iOS's WPA2/IP stack |
 
 Known issue: constant noise from the USB-C side, present with the guitar unplugged (USER, 2026-12-03). The gate
@@ -51,10 +52,17 @@ manager's library), `local/logs/` (device logs: raw, keep local), `local/ref/` (
 - Commits 2026-12-03: `0c3e73c` nam2namb.py, `76897c6` UI/gate/selector, `10c80e8` tone manager + plan, then these
   notes. First push of the repository to GitHub (public) on 2026-12-03.
 - B1 done (2026-12-03): `platform/bt.c` + `apps/btdiag`, image `e6525af8…`; see the hardware log.
-- Next action: **B2**: an LE peripheral on top of `bt.c`: set a locally administered random/static address, LE
-  advertising with a name (e.g. "SWEETONE3K"), accept one connection, L2CAP fixed channel 4 (ATT) with a minimal GATT
-  server (one service: a readable characteristic first). Exit: BlueZ on the PC (`bluetoothctl` / Python `bleak`)
-  connects and reads it. Then B3: write characteristics for a .namb transfer (MTU exchange, chunked writes, CRC
-  checked by namb_verify_crc) and GAIN/GATE/VOL/capture, run inside the passthrough on a spare core.
+- B2 done (2026-12-03, NOT committed yet: commit/push needs the USER's OK): `platform/bthost.c` (Classic host: SSP
+  Just Works, L2CAP, SDP A2DP Sink record, AVDTP SBC sink) + btdiag session + `tools/sbclog.py`; image `a35a35bd…`.
+  Plan changed by the USER: Bluetooth only (no Wi-Fi), and streaming backing tracks from other devices (A2DP sink)
+  comes first; tones/controls later over the same Classic link (an L2CAP socket from Python's stdlib on the PC).
+- Next action: **B3**: SBC decoding on the phone, 44.1 -> 48 kHz resampling with a drift servo, mixed under the guitar
+  on cpu0, BT VOL row on the UI; the Bluetooth host on a free core inside the passthrough. Decoder candidate:
+  Android's OI SBC decoder (Apache-2.0, integer only), downloaded to `local/ref/android-sbc-20261203/`. Compiling and
+  running it on the PC (to compare with ffmpeg) was blocked by the permission classifier on 2026-12-03: the USER has
+  to approve that (or ask for our own decoder) before it is vendored into `third_party/`.
+- Noise: compare a 10 s capture with nothing in the AB13X jack on the PC (arecord) and on the phone (usbhost image).
+  PC 2026-12-01 idle floor -69..-77 dBFS vs about -52 dBFS on the phone (muted strings): if the phone is much worse,
+  look at the PM6150 OTG boost (VBUS) settings.
 - Also open: run image `24ea25d1` (de-click) on the phone; T2 (tones over USB at boot); noise measurement; a licence
   for this repository (none yet); permission to adapt ios-sweet's unlicensed code (so far re-implemented).

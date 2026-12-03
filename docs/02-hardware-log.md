@@ -923,3 +923,37 @@ BT STATS: 977 COMMANDS, 404 RX BYTES, 0 RX FIFO ERRORS, 1 TIMEOUTS, 0 UNMATCHED;
 - Read BD_ADDR answered (not all zero); the address is a device identifier and is only logged masked. B2 will set
   our own locally administered address.
 - Next: B2, an LE peripheral (advertising, one GATT service) that a PC can connect to.
+
+## 2026-12-03: B2 `btdiag` A2DP run 1: the user's phone pairs with SWEETONE3K and streams music, 0 packets lost
+
+Image `a35a35bd…`: B1 + `platform/bthost.c`, a small Classic host (written from the Core / A2DP / AVDTP specs):
+discoverable + connectable as a loudspeaker (class 0x240414, EIR name + Audio Sink UUID), SSP Just Works
+(NoInputNoOutput, general bonding), link keys in RAM, L2CAP basic mode (signaling, information, config), SDP server
+with one A2DP Sink record, AVDTP sink SEP (SBC 44.1/48 kHz, all modes, bitpool 2-53), RTP/SBC media; `bt.c` now
+frames H4 events and ACL packets into queues and tracks ACL buffers (Number Of Completed Packets). The SBC stream is
+recorded (30 s) and dumped into the USB log ("S" lines; `tools/sbclog.py` rebuilds the .sbc and decodes it with
+ffmpeg). No decoding or playback on the phone yet. PC plugged in; the USER paired their phone and played music.
+OBSERVED:
+
+```text
+BT ACL: RC 0, 1024 BYTES X 7 BUFFERS
+BT HOST: EVENT MASK 0 NAME 0 CLASS 0 SSP 0 POLICY 0 EIR 0 SCAN 0
+BT CONNECTED: HANDLE 1 (DEVICE XX:XX:XX:XX:XX:XX)
+BT SIMPLE PAIRING COMPLETE: STATUS 0
+BT PAIRED: LINK KEY TYPE 4 STORED (RAM ONLY)
+BT ENCRYPTION ON: STATUS 0
+BT L2CAP: AVDTP SIGNALING CHANNEL OPEN (PSM 19)
+BT AVDTP SET CONFIGURATION: SBC 44100 HZ, 2 CH (MODE 3), 16 BLOCKS, 8 SUBBANDS, LOUDNESS, BITPOOL 2-53
+BT L2CAP: AVDTP MEDIA CHANNEL OPEN (PSM 19)
+BT AVDTP START
+A2DP: 1 CONNECTIONS, 1 PAIRINGS (0 FAILED), ..., 8 L2CAP CHANNELS, 8 SDP REQUESTS, 5 AVDTP COMMANDS (0 REJECTED), 1 STARTS
+A2DP MEDIA: 1348 PACKETS, 10311 SBC FRAMES, 1227009 BYTES, 0 LOST, 0 BAD; RECORDED 1227009 BYTES
+SBC END 1227009 BYTES, 1598 LINES, SUM 99ae623      (tools/sbclog.py: 0 gaps, checksum MATCH)
+```
+
+- ffmpeg decodes the recording as 29.9 s of 44.1 kHz stereo music (mean -34 dB, peak -6.9 dB); the recording stays
+  in `local/logs/` (it is the user's music).
+- Pairing (type 4 = unauthenticated P-192 key, i.e. Just Works), encryption, SDP, AVDTP setup and the media channel
+  all worked on the first attempt; ~40 kB/s of SBC over the 3 Mbaud UART with 0 lost and 0 bad packets.
+- USER: "it paired and played music. no audio from the phone tho": expected, this stage only records. Next (B3):
+  decode SBC on the phone and mix it into the headphone output under the guitar.

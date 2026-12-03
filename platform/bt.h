@@ -23,7 +23,7 @@ struct bt_info {
 
 struct bt_stats {
 	unsigned tx_pkts, rx_bytes, rx_fifo_err, ibs_sleep, ibs_wake_rx, ibs_wake_tx, ibs_ack_tx, wake_fail,
-		 timeouts, garbage;
+		 timeouts, garbage, ev_dropped, acl_rx, acl_tx, acl_dropped;
 };
 
 int bt_open(struct bt_info *bi);		/* clocks, pins, UART open, rails; 0 = ok */
@@ -36,4 +36,8 @@ int bt_setup(struct bt_info *bi, const uint8_t *patch, uint32_t patch_len, const
 int bt_hci_cmd(uint16_t opcode, const uint8_t *params, unsigned plen, uint8_t *rsp, unsigned *rlen,
 	       unsigned timeout_ms);
 void bt_poll(void);				/* drain RX, answer the controller's in-band sleep bytes */
+int bt_event(uint8_t *out, unsigned max);	/* next queued event: code, length, params; its size or 0 */
+int bt_acl_recv(uint8_t *out);			/* next ACL packet: handle+flags le16, length le16, data; size or 0 */
+int bt_acl_send(uint16_t handle, int first, const uint8_t *d, unsigned len);	/* waits for a controller buffer */
+int bt_acl_config(unsigned *mtu, unsigned *credits);	/* Read_Buffer_Size: ACL payload size and buffer count */
 const struct bt_stats *bt_stats(void);

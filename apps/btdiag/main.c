@@ -14,6 +14,8 @@
 #include "../../platform/rpmh.h"
 #include "../../platform/payload.h"
 #include "../../platform/bt.h"
+#include "../../platform/bthost.h"
+#include <string.h>
 
 #ifndef BUILD_ID
 #define BUILD_ID "unknown"
@@ -48,6 +50,104 @@ static int fdt_initrd(const char *path, const char *name, const uint8_t *v, uint
 
 static uint64_t t0;
 static unsigned long now_ms(void) { return (unsigned long)ms_since(t0); }
+
+/* ---- B2: A2DP sink session. Discoverable as SWEETONE3K; the SBC stream is recorded (at most REC_MAX bytes) and
+ * dumped into the USB log afterwards ("S <hex offset> <base64>"; tools/sbclog.py rebuilds the .sbc for ffmpeg). */
+#define SESSION_MS	(5u * 60u * 1000u)	/* at most 5 min in all */
+#define REC_MAX		(1200u * 1024u)		/* ~30 s at 328 kbit/s */
+static uint8_t rec[REC_MAX];
+static uint32_t rec_n, rec_pkts_dropped;
+
+static void on_media(const uint8_t *sbc, unsigned len, unsigned frames, uint32_t ts)
+{
+	(void)frames, (void)ts;
+	if (rec_n + len > REC_MAX) {
+		rec_pkts_dropped++;
+		return;
+	}
+	memcpy(rec + rec_n, sbc, len);
+	rec_n += len;
+}
+
+static unsigned b64(char *o, const uint8_t *p, unsigned n)
+{
+	static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	unsigned k = 0;
+	for (unsigned i = 0; i < n; i += 3) {
+		uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+		o[k++] = t[v >> 18 & 63], o[k++] = t[v >> 12 & 63];
+		o[k++] = i + 1 < n ? t[v >> 6 & 63] : '=';
+		o[k++] = i + 2 < n ? t[v & 63] : '=';
+	}
+	return k;
+}
+
+static void dump_sbc(void)
+{
+	if (!rec_n || !usbnet_ready())
+		return;
+	const struct bthost_sbc_cfg *c = bthost_config();
+	kprintf("SBC BEGIN %u BYTES, %u HZ, %u CH (LOG ONLY)\n", rec_n, c->rate, c->channels);
+	usbnet_flush(1000);
+	static char line[32 + 1024 + 2];
+	uint32_t sum = 0, lines = 0;
+	for (uint32_t i = 0; i < rec_n; i += 768) {
+		unsigned n = rec_n - i < 768 ? rec_n - i : 768, k = 0;
+		line[k++] = 'S', line[k++] = ' ';
+		for (int sh = 20; sh >= 0; sh -= 4)
+			line[k++] = "0123456789abcdef"[(i >> sh) & 15];
+		line[k++] = ' ';
+		k += b64(line + k, rec + i, n);
+		line[k++] = '\n';
+		log_write(line, k);
+		for (unsigned j = 0; j < n; j++)
+			sum += rec[i + j];
+		if ((++lines & 15) == 0) {
+			usbnet_flush(3000);
+			if (!usbnet_ready()) {
+				kprintf("SBC DUMP ABORTED AT %u (USB LOG GONE)\n", i);
+				return;
+			}
+		}
+	}
+	usbnet_flush(3000);
+	kprintf("SBC END %u BYTES, %u LINES, SUM %x\n", rec_n, lines, sum);
+}
+
+static void a2dp_session(void)
+{
+	fb_color(C_YELLOW);
+	kprintf("%6lu >>> ON YOUR PHONE: BLUETOOTH, PAIR WITH \"SWEETONE3K\", THEN PLAY MUSIC (UP TO 5 MIN; 30 S ARE RECORDED)\n",
+		now_ms());
+	fb_color(C_WHITE);
+	bthost_on_media(on_media);
+	uint64_t t = ticks(), last = t, stream_t = 0;
+	int was_conn = 0, was_stream = 0;
+	while (ms_since(t) < SESSION_MS) {
+		bthost_poll();
+		usbnet_poll();
+		int conn = bthost_connected(), str = bthost_streaming();
+		if (str && !was_stream)
+			stream_t = ticks();
+		if (conn != was_conn || str != was_stream || ms_since(last) >= 5000) {
+			const struct bthost_stats *h = bthost_stats();
+			kprintf("%6lu BT %s%s: %u PACKETS, %u FRAMES, %u BYTES, %u LOST, %u BAD; RECORDED %u BYTES\n", now_ms(),
+				conn ? "CONNECTED" : "WAITING", str ? ", STREAMING" : "", h->media_pkts, h->media_frames,
+				h->media_bytes, h->media_lost, h->media_bad, rec_n);
+			last = ticks();
+		}
+		was_conn = conn, was_stream = str;
+		if (rec_n + 2048 > REC_MAX || (stream_t && !str && rec_n && ms_since(stream_t) > 10000))
+			break;				/* recording full, or the music stopped after a while */
+	}
+	const struct bthost_stats *h = bthost_stats();
+	kprintf("A2DP: %u CONNECTIONS, %u PAIRINGS (%u FAILED), KEYS GIVEN %u MISSING %u, %u L2CAP CHANNELS, %u SDP REQUESTS, "
+		"%u AVDTP COMMANDS (%u REJECTED), %u STARTS, %u SUSPENDS\n", h->connections, h->pairings, h->pair_fail, h->keys_given,
+		h->keys_missing, h->l2cap_open, h->sdp_requests, h->avdtp_cmds, h->avdtp_rejects, h->starts, h->suspends);
+	kprintf("A2DP MEDIA: %u PACKETS, %u SBC FRAMES, %u BYTES, %u LOST, %u BAD; RECORDED %u BYTES (%u PACKETS NOT RECORDED)\n",
+		h->media_pkts, h->media_frames, h->media_bytes, h->media_lost, h->media_bad, rec_n, rec_pkts_dropped);
+	dump_sbc();
+}
 
 static void result(int rc, const struct bt_info *bi)
 {
@@ -118,19 +218,11 @@ void main(uint64_t dtb)
 		for (unsigned i = 0; i < 6; i++)
 			zero &= !bi.bdaddr[i];
 		kprintf("%6lu BT BD_ADDR: %s (MASKED: XX:XX:XX:XX:XX:XX)\n", now_ms(), zero ? "ALL ZERO" : "SET");
-		/* idle: with in-band sleep on, the controller should announce SLEEP_IND; then wake it for one command */
-		kprintf("%6lu BT IDLE 20 S\n", now_ms());
-		for (uint64_t t = ticks(); ms_since(t) < 20000;) {
-			bt_poll();
-			usbnet_poll();
-		}
-		uint8_t r[64];
-		unsigned n = 0;
-		int e = bt_hci_cmd(0x1001, 0, 0, r, &n, 2000);
-		kprintf("%6lu BT READ LOCAL VERSION AFTER IDLE: %s (%d)\n", now_ms(), e ? "NO REPLY" : "OK", e);
-		if (e)
-			rc = -104;
+		usbnet_flush(1000);
+		rc = bthost_init("SWEETONE3K") ? -105 : 0;
 	}
+	if (!rc)
+		a2dp_session();
 	result(rc, &bi);
 	usbnet_flush(3000);
 	halt_for_fastboot();

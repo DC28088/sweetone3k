@@ -102,6 +102,8 @@
 #define TAG_HCI			17u
 #define TAG_DEEP_SLEEP		27u
 
+#define BT_ACLQ		32		/* queued complete ACL packets */
+#define BT_ACL_MAX	1024		/* largest ACL payload accepted from the controller */
 #define E_IO		-5
 #define E_TIMEDOUT	-110
 
@@ -126,8 +128,13 @@ static struct {
 	struct bt_info *bi;
 	unsigned os, baud, tx_chunk, rcg_row, dfs;
 	uint64_t dfs_hz[8];
-	uint8_t rxq[1024];
-	unsigned rxn, rx_st, rx_left, ev_cc, ev_other;
+	uint8_t rxq[2048];			/* complete events only, each as 04 code len params */
+	unsigned rxn, ev_cc, ev_other;
+	unsigned fr_type, fr_need, fr_have;	/* H4 framer: 0 idle, 4 event, 2 ACL */
+	uint8_t fr[4 + 1100];
+	uint8_t aclq[BT_ACLQ][4 + BT_ACL_MAX];	/* complete ACL packets: handle/flags le16, len le16, data */
+	unsigned acl_head, acl_tail;
+	unsigned acl_credits, acl_mtu;
 	int asleep, ack_pending, nowake, ibs_log;
 	unsigned extra_us;
 } b;
@@ -253,7 +260,7 @@ static void packing(void)
 
 static void rx_start(void)
 {
-	b.rx_st = 0;
+	b.fr_type = 0;
 	se_wr(SE_S_IRQ_CLEAR, 0xffffffffu);
 	se_wr(SE_S_CMD0, 1u << 27);			/* UART_START_READ */
 }
@@ -351,31 +358,74 @@ static int set_baud(unsigned baud)
 	return 1;
 }
 
-/* in-band sleep bytes are only valid between packets; everything else goes to the RX queue (H4 events) */
+/* H4 framer. In-band sleep bytes are only valid between packets. Complete events go to the event queue
+ * (Number Of Completed Packets is consumed here: ACL credits), complete ACL packets to the ACL queue. */
+static void frame_done(void)
+{
+	if (b.fr_type == 4) {
+		unsigned n = 1 + b.fr_have;
+		if (b.fr[0] == 0x13 && b.fr_have >= 3) {	/* Number Of Completed Packets */
+			for (unsigned i = 0, k = b.fr[2]; i < k && 3 + 4 * i + 3 < b.fr_have; i++)
+				b.acl_credits += le16(b.fr + 3 + 4 * i + 2);
+			return;
+		}
+		if (b.rxn + n > sizeof(b.rxq)) {
+			st.ev_dropped++;
+			return;
+		}
+		b.rxq[b.rxn] = 0x04;
+		memcpy(b.rxq + b.rxn + 1, b.fr, b.fr_have);
+		b.rxn += n;
+	} else {
+		if (b.acl_head - b.acl_tail >= BT_ACLQ) {
+			st.acl_dropped++;
+			return;
+		}
+		memcpy(b.aclq[b.acl_head % BT_ACLQ], b.fr, b.fr_have);
+		b.acl_head++;
+		st.acl_rx++;
+	}
+}
+
 static void rx_feed(uint8_t c)
 {
-	if (b.rx_st == 0 && c >= IBS_WAKE_ACK && c <= IBS_SLEEP_IND) {
-		if (c == IBS_SLEEP_IND)
-			b.asleep = 1, st.ibs_sleep++;
-		else {
-			b.asleep = 0;
-			if (c == IBS_WAKE_IND)
-				b.ack_pending = 1, st.ibs_wake_rx++;
+	if (b.fr_type == 0) {
+		if (c >= IBS_WAKE_ACK && c <= IBS_SLEEP_IND) {
+			if (c == IBS_SLEEP_IND)
+				b.asleep = 1, st.ibs_sleep++;
+			else {
+				b.asleep = 0;
+				if (c == IBS_WAKE_IND)
+					b.ack_pending = 1, st.ibs_wake_rx++;
+			}
+			if (b.ibs_log < 12) {
+				b.ibs_log++;
+				kprintf("BT IBS: RX %s\n", c == IBS_SLEEP_IND ? "SLEEP_IND" : c == IBS_WAKE_IND ? "WAKE_IND" : "WAKE_ACK");
+			}
+			return;
 		}
-		if (b.ibs_log < 12) {
-			b.ibs_log++;
-			kprintf("BT IBS: RX %s\n", c == IBS_SLEEP_IND ? "SLEEP_IND" : c == IBS_WAKE_IND ? "WAKE_IND" : "WAKE_ACK");
-		}
+		if (c == 0x04 || c == 0x02)
+			b.fr_type = c, b.fr_have = 0, b.fr_need = c == 0x04 ? 2 : 4;
+		else
+			st.garbage++;
 		return;
 	}
-	if (b.rxn < sizeof(b.rxq))
-		b.rxq[b.rxn++] = c;
-	switch (b.rx_st) {
-	case 0: b.rx_st = c == 0x04 ? 1 : 0; break;
-	case 1: b.rx_st = 2; break;
-	case 2: b.rx_left = c, b.rx_st = c ? 3 : 0; break;
-	default: if (--b.rx_left == 0) b.rx_st = 0; break;
+	b.fr[b.fr_have++] = c;
+	if (b.fr_have < b.fr_need)
+		return;
+	if (b.fr_have == (b.fr_type == 0x04 ? 2u : 4u)) {	/* header complete: add the payload length */
+		unsigned len = b.fr_type == 0x04 ? b.fr[1] : le16(b.fr + 2);
+		if (b.fr_type == 0x02 && len > BT_ACL_MAX) {
+			st.garbage++;
+			b.fr_type = 0;
+			return;
+		}
+		b.fr_need += len;
+		if (len)
+			return;
 	}
+	frame_done();
+	b.fr_type = 0;
 }
 
 static void rx_poll(void)
@@ -495,6 +545,68 @@ void bt_poll(void)
 	ibs_service();
 }
 
+int bt_event(uint8_t *out, unsigned max)
+{
+	bt_poll();
+	if (b.rxn < 3)
+		return 0;
+	unsigned el = b.rxq[2], n = 2 + el;
+	if (n > max)
+		n = max;
+	memcpy(out, b.rxq + 1, n);
+	memmove(b.rxq, b.rxq + 3 + el, b.rxn - 3 - el);
+	b.rxn -= 3 + el;
+	return (int)n;
+}
+
+int bt_acl_recv(uint8_t *out)
+{
+	bt_poll();
+	if (b.acl_tail == b.acl_head)
+		return 0;
+	const uint8_t *q = b.aclq[b.acl_tail % BT_ACLQ];
+	unsigned n = 4 + le16(q + 2);
+	memcpy(out, q, n);
+	b.acl_tail++;
+	return (int)n;
+}
+
+int bt_acl_send(uint16_t handle, int first, const uint8_t *d, unsigned len)
+{
+	static uint8_t pkt[5 + BT_ACL_MAX];
+	if (len > b.acl_mtu || len > BT_ACL_MAX)
+		return E_IO;
+	for (uint64_t t = ticks(); !b.acl_credits; ) {
+		bt_poll();
+		if (ms_since(t) > 2000) {
+			st.timeouts++;
+			return E_TIMEDOUT;
+		}
+	}
+	ibs_service();
+	ibs_wake();
+	uint16_t h = (uint16_t)((handle & 0x0fffu) | (first ? 0x2000u : 0x1000u));	/* PB 10 first (flushable), 01 continuation */
+	pkt[0] = 0x02, pkt[1] = (uint8_t)h, pkt[2] = (uint8_t)(h >> 8), pkt[3] = (uint8_t)len, pkt[4] = (uint8_t)(len >> 8);
+	memcpy(pkt + 5, d, len);
+	if (!tx_buf(pkt, 5 + len))
+		return E_IO;
+	b.acl_credits--;
+	st.acl_tx++;
+	return 0;
+}
+
+int bt_acl_config(unsigned *mtu, unsigned *credits)
+{
+	uint8_t r[64];
+	unsigned n = 0;
+	int e = bt_hci_cmd(0x1005, 0, 0, r, &n, 1000);	/* Read_Buffer_Size */
+	if (e || r[0] != 0x0e || n < 13 || r[5])
+		return e ? e : E_IO;
+	b.acl_mtu = le16(r + 6), b.acl_credits = le16(r + 9);
+	*mtu = b.acl_mtu, *credits = b.acl_credits;
+	return 0;
+}
+
 static int hci_send(uint16_t op, const uint8_t *par, unsigned plen)
 {
 	static uint8_t pkt[4 + 255];
@@ -549,7 +661,8 @@ static int hci_wait(uint16_t op, unsigned want, uint8_t *rsp, unsigned *rlen, un
 				rsp[0] = ev, rsp[1] = (uint8_t)el;
 				memcpy(rsp + 2, d, n - 2);
 				*rlen = n;
-				rxq_drop(pos + 3 + el);
+				memmove(b.rxq + pos, b.rxq + pos + 3 + el, b.rxn - pos - 3 - el);
+				b.rxn -= 3 + el;
 				return 0;
 			}
 			pos += 3 + el;
@@ -568,7 +681,6 @@ int bt_hci_cmd(uint16_t op, const uint8_t *par, unsigned plen, uint8_t *rsp, uns
 	unsigned want = W_CC | ((op >> 10) == 0x3f ? W_VSE : 0u);
 	for (unsigned a = 1; a <= 3; a++) {
 		unsigned sleeps = st.ibs_sleep;
-		b.rxn = 0;
 		if (!hci_send(op, par, plen))
 			return E_IO;
 		int e = hci_wait(op, want, rsp, rlen, a == 3 ? timeout_ms : (timeout_ms < 500 ? timeout_ms : 500));
