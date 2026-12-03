@@ -16,7 +16,7 @@ enum { OTG_IDLE, OTG_WAIT_SINK, OTG_ON, OTG_OFF };
 
 struct otg {
 	int state, restored, rc_begin;
-	uint8_t abl_ilim, abl_otgcfg, abl_mode;
+	uint8_t abl_ilim, abl_otgcfg, abl_mode, abl_fsw;
 	uint8_t misc, src, dcdc, usbin;		/* last reads */
 	uint64_t t_begin, t_on, t_off;		/* ticks */
 	const char *why_off;

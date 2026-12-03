@@ -33,6 +33,7 @@
 #define FIFO_N		16384u		/* power of two */
 #define PT_SECS		(PT_MS / 1000 + 2 * PT_PARTS + 2)
 #define UI_CORE		3		/* the UI's core: screen + touchscreen */
+#define BT_CORE		4		/* the Bluetooth host (A2DP sink): MMU off, quiet */
 
 void app_emergency(void) { otg_emergency(); }
 
@@ -228,7 +229,114 @@ static void eng_pull(void)
 	EXC->out_tail = eng_out_tail;
 }
 
-/* one period (cur_frames stereo frames) from the FIFO into a PCM slot */
+/* ---- backing track over Bluetooth (B3, see a2dp.h) ---- */
+#include "a2dp.h"
+#include "../../platform/bt.h"
+#include "../../platform/bthost.h"
+#define A2 ((struct a2dp_ex *)(ENG_NC_PA + A2DP_OFF))
+
+static struct bt_info bti;
+static int bt_rc = -99, btjob_rc = -99;
+static volatile uint32_t bt_run;
+
+/* Bluetooth core: one media packet (SBC frames) into a slot for the engine core */
+static void bt_media(const uint8_t *sbc, unsigned len, unsigned frames, uint32_t ts)
+{
+	(void)frames, (void)ts;
+	struct a2dp_ex *a = A2;
+	uint32_t h = a->pkt_head;
+	if (h - a->pkt_tail >= A2DP_SLOTS || len > A2DP_SLOT) {
+		a->pkt_dropped++;
+		return;
+	}
+	memcpy((void *)a->pkt[h % A2DP_SLOTS], sbc, len);
+	a->len[h % A2DP_SLOTS] = len;
+	a->rate = bthost_config()->rate;
+	dsb();
+	a->pkt_head = h + 1;
+}
+
+static int bt_job(void *arg)
+{
+	(void)arg;
+	struct a2dp_ex *a = A2;
+	unsigned starts = 0;
+	while (bt_run) {
+		bthost_poll();
+		const struct bthost_stats *h = bthost_stats();
+		if (h->starts != starts) {
+			starts = h->starts;
+			a->epoch++;
+		}
+		a->state = bthost_streaming() ? BTS_STREAMING : bthost_connected() ? BTS_CONNECTED : BTS_WAITING;
+	}
+	bthost_shutdown();
+	a->state = BTS_OFF;
+	return 0;
+}
+
+/* cpu0, before the passthrough: controller up (firmware from the payload), host up, then the Bluetooth core takes
+ * over (from then on bt.c / bthost.c print nothing). ~3 s. 0 = discoverable as SWEETONE3K. */
+static int pt_bt_start(void)
+{
+	struct payload_file fw, nvm;
+	memset((void *)A2, 0, sizeof(struct a2dp_ex));
+	if (!g_payload || payload_find(g_payload, "bt/crbtfw21.tlv", &fw) || payload_find(g_payload, "bt/crnv21.bin", &nvm))
+		return -201;
+	int rc = bt_open(&bti);
+	if (!rc)
+		rc = bt_power_on(&bti);
+	if (!rc)
+		rc = bt_setup(&bti, fw.data, (uint32_t)fw.size, nvm.data, (uint32_t)nvm.size, 3000000u, 1);
+	if (rc)
+		return rc;
+	if (bthost_init("SWEETONE3K"))
+		return -202;
+	bthost_on_media(bt_media);
+	A2->state = BTS_WAITING;
+	bt_quiet = 1;
+	bt_run = 1;
+	dsb();
+	uint32_t d;
+	if (probe_reads(BT_CORE, 0, 0, &d, 300) < 0 || job_post(BT_CORE, bt_job, 0)) {
+		bt_run = 0;
+		bt_quiet = 0;
+		A2->state = BTS_OFF;
+		return -203;
+	}
+	return 0;
+}
+
+static void pt_bt_stop(void)
+{
+	if (bt_rc)
+		return;
+	bt_run = 0;
+	dsb();
+	uint64_t t = ticks();
+	while (ms_since(t) < 4000 && !job_finished(BT_CORE, &btjob_rc))
+		;
+	bt_quiet = 0;
+}
+
+/* cpu0: the track at 48 kHz from the engine core (one uncached read per frame); a gap fades the last sample */
+static uint32_t trk_tail;
+static int32_t trk_hold[2];
+static uint32_t lv_trk;
+static int32_t limit(int32_t v, struct part_stats *q)
+{
+	int32_t a = v < 0 ? -v : v;
+	if (a > PT_KNEE) {			/* soft limiter: knee + d * R / (d + R) never reaches R */
+		int32_t d = a - PT_KNEE, r = 32767 - PT_KNEE;
+		a = PT_KNEE + (int32_t)((int64_t)d * r / (d + r));
+		v = v < 0 ? -a : a;
+		q->clipped++;			/* counts limited samples */
+		lv_lim = 1;
+	}
+	return v;
+}
+
+/* one period (cur_frames stereo frames) from the FIFO into a PCM slot, the backing track mixed in */
 #define PT_REFADE	240			/* frames (5 ms) of fade-in after a gap */
 static uint32_t fade_n;
 static void fill_slot(unsigned slot)
@@ -245,6 +353,11 @@ static void fill_slot(unsigned slot)
 	static uint32_t refade = PT_REFADE;
 	uint8_t *o = pcm_mem + slot * SWEET_PCM_STRIDE;
 	unsigned pad = 0;
+	struct a2dp_ex *ta = A2;
+	uint32_t t_head = ta->out_head;
+	if (t_head - trk_tail > A2DP_OUT)		/* the engine restarted the ring */
+		trk_tail = t_head;
+	uint32_t tg = ui.trk_db == UI_TRK_OFF ? 0 : db_lin(ui.trk_db);	/* Q12 */
 	for (unsigned f = 0; f < cur_frames; f++) {
 		int32_t v;
 		if (f_tail != f_head) {
@@ -257,26 +370,35 @@ static void fill_slot(unsigned slot)
 		}
 		v = (int32_t)(((int64_t)v * (route_engine ? parts[cur_part].gain_q8 : 512) * db_lin(ui.vol_db)) >> 20);
 		/* amp x4, bypass (clean) x2, then VOL; Q8 x Q12 */
-		int32_t a = v < 0 ? -v : v;
-		if (a > PT_KNEE) {			/* soft limiter: knee + d * R / (d + R) never reaches R */
-			int32_t d = a - PT_KNEE, r = 32767 - PT_KNEE;
-			a = PT_KNEE + (int32_t)((int64_t)d * r / (d + r));
-			v = v < 0 ? -a : a;
-			q->clipped++;			/* counts limited samples */
-			lv_lim = 1;
+		int32_t tl, tr;
+		if (trk_tail != t_head) {
+			uint32_t tv = ta->out[trk_tail++ & (A2DP_OUT - 1)];
+			trk_hold[0] = (int16_t)(tv & 0xffff), trk_hold[1] = (int16_t)(tv >> 16);
+		} else {
+			trk_hold[0] = trk_hold[0] * 31 / 32, trk_hold[1] = trk_hold[1] * 31 / 32;
 		}
-		if (fade_n < PT_FADE)
-			v = v * (int32_t)fade_n / PT_FADE;
-		uint16_t av = (uint16_t)(v < 0 ? -v : v);
-		if (av > sec[nsec].out_peak)
-			sec[nsec].out_peak = av;
-		if (av > lv_out)
-			lv_out = av;
+		tl = trk_hold[0], tr = trk_hold[1];
+		tl = (int32_t)((int64_t)tl * tg >> 12), tr = (int32_t)((int64_t)tr * tg >> 12);
+		uint32_t at = (uint32_t)(tl < 0 ? -tl : tl) | (uint32_t)(tr < 0 ? -tr : tr);
+		if (at > lv_trk)
+			lv_trk = at;
+		int32_t ch[2] = { limit(v + tl, q), limit(v + tr, q) };
+		for (unsigned c = 0; c < 2; c++) {
+			int32_t x = ch[c];
+			if (fade_n < PT_FADE)
+				x = x * (int32_t)fade_n / PT_FADE;
+			uint16_t av = (uint16_t)(x < 0 ? -x : x);
+			if (av > sec[nsec].out_peak)
+				sec[nsec].out_peak = av;
+			if (av > lv_out)
+				lv_out = av;
+			uint16_t u = (uint16_t)(int16_t)x;
+			o[f * 4 + 2 * c] = (uint8_t)u;
+			o[f * 4 + 2 * c + 1] = (uint8_t)(u >> 8);
+		}
 		fade_n++;
-		uint16_t u = (uint16_t)(int16_t)v;
-		o[f * 4 + 0] = o[f * 4 + 2] = (uint8_t)u;
-		o[f * 4 + 1] = o[f * 4 + 3] = (uint8_t)(u >> 8);
 	}
+	ta->out_tail = trk_tail;
 	q->pad += pad;
 	sec[nsec].pad += (uint16_t)pad;
 	if (fade_n > 48000 && (pad || lvl > cur_frames + PT_SLACK + 96))	/* after the first second */
@@ -522,6 +644,7 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 		q->no_engine = 1;			/* the engine did not load: clean sound rather than none */
 	}
 	q->gap_min_us = 0xffffffffu;
+	trk_tail = A2->out_head;
 	uint64_t t0 = ticks(), t_otg = t0, t_adsp = t0, t_sec = t0, t_st = t0, t_loop = t0, t_last_done = 0, t_first = 0;
 	uint64_t t_ui = t0;
 	ui_bypass = 0;
@@ -611,6 +734,11 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 			ui.glitches = glitches;
 			ui.dsp_lat_us = lat_last_us > 0 ? (uint32_t)lat_last_us : 0;
 			ui.eng_load_pm = (uint32_t)((uint64_t)EXC->blk_last_ticks * 1000000 / tick_hz());
+			ui.bt_state = bt_rc ? BTS_OFF : A2->state;
+			ui.bt_rate = A2->dec_rate ? A2->dec_rate : A2->rate;
+			ui.trk_pk = lv_trk > 32767 ? 32767 : lv_trk;
+			ui.trk_drops = A2->trk_underruns;
+			lv_trk = 0;
 		}
 		if (ms_since(t_otg) >= 20) {
 			t_otg = ticks();
@@ -751,7 +879,7 @@ static int stage3p(void)
 	}
 	ui.eng_ok = eng_rc == 0;
 	ui.touch_ok = touch_rc == 0;
-	ui.gain_db = 0, ui.gate_db = UI_GATE_DEF, ui.vol_db = 0;
+	ui.gain_db = 0, ui.gate_db = UI_GATE_DEF, ui.vol_db = 0, ui.trk_db = UI_TRK_DEF;
 	ui.run = 1;
 	dsb();
 	uint32_t udummy;
@@ -779,6 +907,7 @@ static int stage3p(void)
 		;
 	fb_mute(0);
 	fb_clear(C_BLACK);
+	pt_bt_stop();
 	if (ps[0].stopped)
 		why_end = "STOP TAPPED";
 	if (fatal || (strcmp(why_end, "TIME") && strcmp(why_end, "STOP TAPPED")))
@@ -791,6 +920,7 @@ vbus_off:
 	otg_off(&og, why_end);
 	otg_end(&og);
 out_off:
+	pt_bt_stop();
 	out_down();
 	restart = usbnet_restart();
 	say(C_YELLOW, "DONE. UNPLUG THE AB13X, THEN PLUG THE PC CABLE BACK IN (WAITING UP TO 180 S)");
@@ -804,8 +934,8 @@ out_off:
 	kprintf("PASSTHROUGH: RC %d, END BECAUSE %s; HOST RC %d STAGE %d; CAPTURE START %d (FOUND %d IF %u ALT %u EP %x MPS %u); "
 		"USB LOG RESTART %d\n", rc, why_end, host_rc, xr.stage, au_rc, found, au.iface, au.alt, au.ep, au.mps,
 		restart);
-	kprintf("OTG: BEGIN %d, VBUS ON %lu MS, OFF BECAUSE %s, RESTORED %s; %u POLLS, SLOWEST %u US, READ ERRORS %u\n",
-		og.rc_begin, og.t_on && og.t_off > og.t_on ? (unsigned long)((og.t_off - og.t_on) * 1000 / tick_hz()) : 0ul,
+	kprintf("OTG: BEGIN %d (BOOST FSW %x -> 0B), VBUS ON %lu MS, OFF BECAUSE %s, RESTORED %s; %u POLLS, SLOWEST %u US, "
+		"READ ERRORS %u\n", og.rc_begin, og.abl_fsw, og.t_on && og.t_off > og.t_on ? (unsigned long)((og.t_off - og.t_on) * 1000 / tick_hz()) : 0ul,
 		og.why_off ? og.why_off : "-", og.restored ? "YES" : "NO - CHECK", og.polls, og.max_poll_us,
 		og.read_errors);
 	kprintf("FRAME CLOCK: MOCK UTMI CFG %x -> %x (RC %d); EP0 HALTS RECOVERED %u; SPEED %d\n", xr.utmi_cfg_found,
@@ -854,6 +984,19 @@ out_off:
 		const struct touch_stats *tsx = touch_stats();
 		kprintf("TOUCH: %u FRAMES, %u ERRORS (%u NACK, %u TIMEOUT, %u CHECKSUM), %u ABORTS\n", tsx->frames,
 			tsx->errors, tsx->nacks, tsx->timeouts, tsx->bad_sum, tsx->aborts);
+	}
+	if (bt_rc != -99) {
+		const struct bthost_stats *h = bthost_stats();
+		struct a2dp_ex *a = A2;
+		kprintf("BLUETOOTH: RC %d, CORE %u JOB RC %d; %u CONNECTIONS, %u PAIRINGS (%u FAILED), %u AVDTP COMMANDS, "
+			"%u STARTS, %u SUSPENDS; MEDIA %u PACKETS, %u LOST, %u BAD, %u NOT QUEUED\n", bt_rc, BT_CORE, btjob_rc,
+			h->connections, h->pairings, h->pair_fail, h->avdtp_cmds, h->starts, h->suspends, h->media_pkts,
+			h->media_lost, h->media_bad, a->pkt_dropped);
+		kprintf("TRACK: DECODED %u SBC FRAMES (%u ERRORS, %u PCM OVERRUNS) AT %u HZ, %u CH, SLOWEST PACKET %lu US; "
+			"%u STARTS, %u UNDERRUNS, %u RESYNCS, %u FRAMES OUT (ENGINE CORE); SERVO %d..%d PPM (NOW %d); TRACK LEVEL "
+			"%d DB\n", a->dec_frames, a->dec_errors, a->pcm_overrun, a->dec_rate, a->dec_channels,
+			(unsigned long)((uint64_t)a->dec_max_ticks * 1000000 / tick_hz()), a->trk_starts, a->trk_underruns,
+			a->trk_resyncs, a->trk_frames, a->trk_ppm_min, a->trk_ppm_max, a->trk_ppm, ui.trk_db);
 	}
 	kprintf("IRREGULAR SECONDS ONLY (PADDED/TRIMMED/LOST/SLOW LOOP); %u SECONDS IN TOTAL\n", nsec);
 	kprintf("PER SECOND: S PART FIFO-MIN FIFO-MAX IN-PEAK PKTS WRITES DONE PAD TRIM MAX-DONE-GAP-MS BAD LOOP-MAX-MS "

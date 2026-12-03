@@ -431,7 +431,7 @@ static void avdtp_rx(int c, const uint8_t *d, unsigned len)
 		}
 		if (sigid == 0x03)
 			sep_state = S_CONFIGURED;
-		kprintf("BT AVDTP %s: SBC %u HZ, %u CH (MODE %u), %u BLOCKS, %u SUBBANDS, %s, BITPOOL %u-%u\n",
+		BT_LOG("BT AVDTP %s: SBC %u HZ, %u CH (MODE %u), %u BLOCKS, %u SUBBANDS, %s, BITPOOL %u-%u\n",
 			sigid == 0x03 ? "SET CONFIGURATION" : "RECONFIGURE", cfg.rate, cfg.channels, cfg.mode, cfg.blocks,
 			cfg.subbands, cfg.alloc ? "SNR" : "LOUDNESS", cfg.min_bitpool, cfg.max_bitpool);
 		avdtp_reply(c, label, 2, sigid, 0, 0);
@@ -448,17 +448,17 @@ static void avdtp_rx(int c, const uint8_t *d, unsigned len)
 		return;
 	case 0x07:					/* START */
 		sep_state = S_STREAMING, hs.starts++, seq_valid = 0;
-		kprintf("BT AVDTP START\n");
+		BT_LOG("BT AVDTP START\n");
 		avdtp_reply(c, label, 2, sigid, 0, 0);
 		return;
 	case 0x09:					/* SUSPEND */
 		sep_state = S_OPEN, hs.suspends++;
-		kprintf("BT AVDTP SUSPEND\n");
+		BT_LOG("BT AVDTP SUSPEND\n");
 		avdtp_reply(c, label, 2, sigid, 0, 0);
 		return;
 	case 0x08: case 0x0a:				/* CLOSE, ABORT */
 		sep_state = S_IDLE;
-		kprintf("BT AVDTP %s\n", sigid == 0x08 ? "CLOSE" : "ABORT");
+		BT_LOG("BT AVDTP %s\n", sigid == 0x08 ? "CLOSE" : "ABORT");
 		avdtp_reply(c, label, 2, sigid, 0, 0);
 		return;
 	case 0x0d:					/* DELAY_REPORT */
@@ -546,7 +546,7 @@ static void sig_rx(int li, const uint8_t *d, unsigned len)
 			sig_send(li, 0x03, id, r, 8);
 			send_config_req(c);
 			hs.l2cap_open++;
-			kprintf("BT L2CAP: %s CHANNEL OPEN (PSM %x)\n", kind == K_SDP ? "SDP" : kind == K_SIG ? "AVDTP SIGNALING" :
+			BT_LOG("BT L2CAP: %s CHANNEL OPEN (PSM %x)\n", kind == K_SDP ? "SDP" : kind == K_SIG ? "AVDTP SIGNALING" :
 				"AVDTP MEDIA", psm);
 			break;
 		}
@@ -691,9 +691,9 @@ static void event(const uint8_t *e, unsigned n)
 					break;
 				}
 			hs.connections++;
-			kprintf("BT CONNECTED: HANDLE %x (DEVICE XX:XX:XX:XX:XX:XX)\n", le16(p + 1));
+			BT_LOG("BT CONNECTED: HANDLE %x (DEVICE XX:XX:XX:XX:XX:XX)\n", le16(p + 1));
 		} else
-			kprintf("BT CONNECTION FAILED: STATUS %x\n", p[0]);
+			BT_LOG("BT CONNECTION FAILED: STATUS %x\n", p[0]);
 		break;
 	case 0x05: {					/* Disconnection Complete: status, handle, reason */
 		int li = link_of_handle(le16(p + 1) & 0x0fff);
@@ -704,7 +704,7 @@ static void event(const uint8_t *e, unsigned n)
 			links[li].used = 0;
 		}
 		hs.disconnections++;
-		kprintf("BT DISCONNECTED: HANDLE %x REASON %x\n", le16(p + 1), p[3]);
+		BT_LOG("BT DISCONNECTED: HANDLE %x REASON %x\n", le16(p + 1), p[3]);
 		break;
 	}
 	case 0x17: {					/* Link Key Request */
@@ -723,7 +723,7 @@ static void event(const uint8_t *e, unsigned n)
 	case 0x18:					/* Link Key Notification: addr, key, type */
 		bthost_add_key(p, p + 6, p[22]);
 		hs.pairings++;
-		kprintf("BT PAIRED: LINK KEY TYPE %u STORED (RAM ONLY)\n", p[22]);
+		BT_LOG("BT PAIRED: LINK KEY TYPE %u STORED (RAM ONLY)\n", p[22]);
 		break;
 	case 0x16:					/* PIN Code Request (legacy pairing): 0000 */
 		memcpy(r, p, 6), r[6] = 4;
@@ -746,16 +746,16 @@ static void event(const uint8_t *e, unsigned n)
 	case 0x36:					/* Simple Pairing Complete */
 		if (p[0])
 			hs.pair_fail++;
-		kprintf("BT SIMPLE PAIRING COMPLETE: STATUS %x\n", p[0]);
+		BT_LOG("BT SIMPLE PAIRING COMPLETE: STATUS %x\n", p[0]);
 		break;
 	case 0x06:
-		kprintf("BT AUTHENTICATION COMPLETE: STATUS %x\n", p[0]);
+		BT_LOG("BT AUTHENTICATION COMPLETE: STATUS %x\n", p[0]);
 		break;
 	case 0x08:
-		kprintf("BT ENCRYPTION %s: STATUS %x\n", p[3] ? "ON" : "OFF", p[0]);
+		BT_LOG("BT ENCRYPTION %s: STATUS %x\n", p[3] ? "ON" : "OFF", p[0]);
 		break;
 	case 0x12:
-		kprintf("BT ROLE CHANGE: STATUS %x, NOW %s\n", p[0], p[7] ? "PERIPHERAL" : "CENTRAL");
+		BT_LOG("BT ROLE CHANGE: STATUS %x, NOW %s\n", p[0], p[7] ? "PERIPHERAL" : "CENTRAL");
 		break;
 	default:
 		break;
@@ -778,7 +778,7 @@ int bthost_init(const char *name)
 	uint8_t p[248];
 	unsigned credits = 0;
 	int e = bt_acl_config(&acl_mtu, &credits);
-	kprintf("BT ACL: RC %d, %u BYTES X %u BUFFERS\n", e, acl_mtu, credits);
+	BT_LOG("BT ACL: RC %d, %u BYTES X %u BUFFERS\n", e, acl_mtu, credits);
 	if (e)
 		return -1;
 	static const uint8_t mask[8] = { 0xff, 0xff, 0xfb, 0xff, 0x07, 0xf8, 0xbf, 0x3d };
@@ -803,6 +803,20 @@ int bthost_init(const char *name)
 	int r6 = cmd(0x0c52, eir, 241);				/* Write_Extended_Inquiry_Response */
 	uint8_t scan = 0x03;
 	int r7 = cmd(0x0c1a, &scan, 1);				/* Write_Scan_Enable: inquiry + page */
-	kprintf("BT HOST: EVENT MASK %d NAME %d CLASS %d SSP %d POLICY %d EIR %d SCAN %d\n", r1, r2, r3, r4, r5, r6, r7);
+	BT_LOG("BT HOST: EVENT MASK %d NAME %d CLASS %d SSP %d POLICY %d EIR %d SCAN %d\n", r1, r2, r3, r4, r5, r6, r7);
 	return r1 || r2 || r3 || r4 || r7 ? -2 : 0;
+}
+
+/* drop every link (the source sees a clean disconnection, not a timeout) and stop being discoverable */
+void bthost_shutdown(void)
+{
+	uint8_t scan = 0, r[3];
+	cmd(0x0c1a, &scan, 1);
+	for (int i = 0; i < MAX_LINKS; i++)
+		if (links[i].used) {
+			put16(r, links[i].handle), r[2] = 0x13;	/* remote user terminated connection */
+			cmd(0x0406, r, 3);
+		}
+	for (uint64_t t = ticks(); bthost_connected() && ms_since(t) < 1000;)
+		bthost_poll();
 }

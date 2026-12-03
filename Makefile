@@ -140,6 +140,9 @@ MODELS       = $(sort $(wildcard local/models/*.namb))
 MODELS_DIR   = $(wildcard local/models)
 MODEL_SPECS  = a2full.namb=$(ENGINE)/weights/a2full.namb a2lite.namb=$(ENGINE)/weights/a2lite.namb \
 	$(foreach f,$(MODELS),m/$(notdir $(f))=$(f))
+# Bluetooth firmware (local only, never committed) for the passthrough's backing track; optional
+BT_FW       ?= local/bt
+BT_FILES     = $(wildcard $(BT_FW)/crbtfw21.tlv $(BT_FW)/crnv21.bin)
 
 $(AD)/start.o: boot/start.S
 	@mkdir -p $(dir $@)
@@ -157,11 +160,12 @@ $(AD)/Image: $(AD)/image.elf
 	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
 
 $(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES) $(SNS_ETC) $(SNS_LIB) $(ENGINE)/weights/a2full.namb \
-	$(ENGINE)/weights/a2lite.namb $(MODELS) $(MODELS_DIR)
+	$(ENGINE)/weights/a2lite.namb $(MODELS) $(MODELS_DIR) $(BT_FILES)
 	@test -f $(ADSP_FW)/adsp.mdt || { echo "error: $(ADSP_FW)/adsp.mdt missing (ADSP firmware, local only)" >&2; exit 1; }
 	@test -d $(SNS_DIR)/etc/sensors || echo "warning: $(SNS_DIR) missing: no sensor files, the ADSP's sensor PD will kill it after ~40 s" >&2
 	@mkdir -p $(dir $@)
-	@$(PYTHON) -I tools/mkpayload.py $@ $(foreach f,$(ADSP_FILES),$(notdir $(f))=$(f)) $(SNS_SPECS) $(MODEL_SPECS) | tail -n 3
+	@$(PYTHON) -I tools/mkpayload.py $@ $(foreach f,$(ADSP_FILES),$(notdir $(f))=$(f)) $(SNS_SPECS) $(MODEL_SPECS) \
+		$(foreach f,$(BT_FILES),bt/$(notdir $(f))=$(f)) | tail -n 3
 
 $(AD)/boot.img: $(AD)/Image $(AD)/payload.bin
 	@test -f $(STOCK_DTB) || { echo "error: $(STOCK_DTB) missing" >&2; exit 1; }
@@ -170,11 +174,17 @@ $(AD)/boot.img: $(AD)/Image $(AD)/payload.bin
 
 # ---- passthru (M5c): audiodiag stages 1-3a + AB13X capture (VBUS, xHCI) -> headphones; same ADSP payload ----
 PT          := $(BUILD)/passthru
-PT_SRC      := $(AD_SRC) platform/xhci.c platform/otg.c platform/touch.c apps/audiodiag/ui.c
+PT_SRC      := $(AD_SRC) platform/xhci.c platform/otg.c platform/touch.c apps/audiodiag/ui.c platform/bt.c \
+	platform/bthost.c
+# Android's SBC decoder (Apache-2.0, unmodified; integer only): runs on the engine core for the backing track
+SBC_DIR     := third_party/android-sbc
+SBC_SRC     := $(wildcard $(SBC_DIR)/srce/*.c)
+SBC_INC     := -I$(SBC_DIR)/include -I$(SBC_DIR)/compat
 # the NAM engine core's code: FP/NEON, A76 tuning (runs on cpu6 only)
 PT_FP_SRC   := apps/audiodiag/engine.c $(ENGINE)/engines/cortex-a76/a2full/nam_a2full.c \
 	$(ENGINE)/engines/cortex-a76/a2lite/nam_a2lite.c $(ENGINE)/namb/namb_reader.c
-PT_OBJ      := $(PT)/start.o $(patsubst %.c,$(PT)/%.o,$(PT_SRC)) $(patsubst %.c,$(PT)/%.o,$(PT_FP_SRC))
+PT_OBJ      := $(PT)/start.o $(patsubst %.c,$(PT)/%.o,$(PT_SRC)) $(patsubst %.c,$(PT)/%.o,$(PT_FP_SRC)) \
+	$(patsubst %.c,$(PT)/%.o,$(SBC_SRC))
 PTFLAGS     := -DAUDIODIAG_PASSTHRU=1 -DSPMI_ALLOW_OTG=1
 
 $(PT)/start.o: boot/start.S
@@ -183,13 +193,16 @@ $(PT)/start.o: boot/start.S
 $(patsubst %.c,$(PT)/%.o,$(PT_SRC)): $(PT)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(PTFLAGS) -c $< -o $@
-$(PT)/apps/audiodiag/engine.o: apps/audiodiag/engine.c apps/audiodiag/engine.h
+$(PT)/apps/audiodiag/engine.o: apps/audiodiag/engine.c apps/audiodiag/engine.h apps/audiodiag/a2dp.h
 	@mkdir -p $(dir $@)
-	$(CC) $(FPCFLAGS) -Werror -c $< -o $@
+	$(CC) $(FPCFLAGS) $(SBC_INC) -Werror -c $< -o $@
+$(patsubst %.c,$(PT)/%.o,$(SBC_SRC)): $(PT)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(SBC_INC) -Wno-error -c $< -o $@
 $(filter-out $(PT)/apps/%,$(patsubst %.c,$(PT)/%.o,$(PT_FP_SRC))): $(PT)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(FPCFLAGS) -c $< -o $@
-$(PT)/apps/audiodiag/main.o: apps/audiodiag/passthru.c apps/audiodiag/engine.h apps/audiodiag/ui.h
+$(PT)/apps/audiodiag/main.o: apps/audiodiag/passthru.c apps/audiodiag/engine.h apps/audiodiag/ui.h apps/audiodiag/a2dp.h
 
 $(PT)/image.elf: $(PT_OBJ) boot/link.ld
 	$(CC) $(CFLAGS) $(LDFLAGS) $(PT_OBJ) -o $@
@@ -364,7 +377,7 @@ $(UC)/boot.img: $(UC)/Image $(BUILD)/ramdisk-empty.gz
 UH      := $(BUILD)/usbhost
 UH_SRC  := $(UD_SRC) platform/xhci.c
 UH_OBJ  := $(UH)/start.o $(patsubst %.c,$(UH)/%.o,$(UH_SRC))
-UHFLAGS := -DUSBDIAG_VBUS=1 -DUSBDIAG_HOST=1 -DSPMI_ALLOW_OTG=1
+UHFLAGS := -DUSBDIAG_VBUS=1 -DUSBDIAG_HOST=1 -DSPMI_ALLOW_OTG=1 -DSPMI_ALLOW_FSW=1	# FSW: noise test (2026-12-03)
 
 $(UH)/start.o: boot/start.S
 	@mkdir -p $(dir $@)

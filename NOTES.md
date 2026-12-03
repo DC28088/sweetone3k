@@ -25,7 +25,7 @@ engine on cpu6 -> WCD9375 headphone jack via the ADSP. Touch UI on cpu3.
 | Switch de-click (skip piled-up input, fade gaps) | Built into image `24ea25d1…`, NOT yet run on the phone |
 | Bluetooth B1: WCN3990 controller + firmware (`make btdiag`) | Works (2026-12-03, first try): BT 5.1 firmware, 3 Mbaud, in-band sleep |
 | Bluetooth B2: A2DP sink (pair, stream music; `make btdiag`) | Works (2026-12-03): 30 s of the user's music, 0 lost; recorded only, not played yet |
-| Bluetooth B3: decode SBC + mix the backing track into the headphones | Not started: waiting for the USER's decision on the SBC decoder (see handoff) |
+| Bluetooth B3: decode SBC + mix the backing track into the headphones (`make passthru`) | Works (2026-12-03, `48aefecf…`): USER "perfect"; 0 lost, 0 resyncs, 400 periods/s |
 | Wi-Fi | Not planned for now: firmware runs in the modem; worked in ios-sweet (2026-10-25) only with iOS's WPA2/IP stack |
 
 Known issue: constant noise from the USB-C side, present with the guitar unplugged (USER, 2026-12-03). The gate
@@ -56,13 +56,24 @@ manager's library), `local/logs/` (device logs: raw, keep local), `local/ref/` (
   Just Works, L2CAP, SDP A2DP Sink record, AVDTP SBC sink) + btdiag session + `tools/sbclog.py`; image `a35a35bd…`.
   Plan changed by the USER: Bluetooth only (no Wi-Fi), and streaming backing tracks from other devices (A2DP sink)
   comes first; tones/controls later over the same Classic link (an L2CAP socket from Python's stdlib on the PC).
-- Next action: **B3**: SBC decoding on the phone, 44.1 -> 48 kHz resampling with a drift servo, mixed under the guitar
-  on cpu0, BT VOL row on the UI; the Bluetooth host on a free core inside the passthrough. Decoder candidate:
-  Android's OI SBC decoder (Apache-2.0, integer only), downloaded to `local/ref/android-sbc-20261203/`. Compiling and
-  running it on the PC (to compare with ffmpeg) was blocked by the permission classifier on 2026-12-03: the USER has
-  to approve that (or ask for our own decoder) before it is vendored into `third_party/`.
-- Noise: compare a 10 s capture with nothing in the AB13X jack on the PC (arecord) and on the phone (usbhost image).
-  PC 2026-12-01 idle floor -69..-77 dBFS vs about -52 dBFS on the phone (muted strings): if the phone is much worse,
-  look at the PM6150 OTG boost (VBUS) settings.
-- Also open: run image `24ea25d1` (de-click) on the phone; T2 (tones over USB at boot); noise measurement; a licence
+- B2 committed + pushed (`5ababaa`). USER approved Android's SBC decoder (2026-12-03): host check vs ffmpeg on the
+  user's recording: 10311 frames, 0 errors, same length, max 5 LSB apart. Vendored unmodified in
+  `third_party/android-sbc/` (Apache-2.0 LICENSE + README with upstream path/commit).
+- B3 written, builds (passthru image `6c1883a8…`), UNTESTED: Bluetooth comes up in the passthru before the ADSP
+  boot (bt_setup holds cpu0 ~3 s), then the host runs on cpu4 (MMU off, `bt_quiet`); media packets -> slots at
+  ENG_NC_PA + A2DP_OFF (`apps/audiodiag/a2dp.h`); the engine core (cpu6) decodes one packet per loop pass into a
+  stereo PCM ring; cpu0 resamples to 48 kHz (Catmull-Rom, servo +-1000 ppm holding 150 ms) and mixes under the
+  guitar (output now true stereo); UI row TRACK (-30..+6 dB, OFF, default -6) + BT status line. BT firmware goes
+  into the audiodiag/passthru payload when `local/bt` has it. Summary lines BLUETOOTH: / TRACK: at the end.
+- NOISE FIXED (noise runs 1-2, 2026-12-03, hardware log): the bootloader leaves the SMB5 boost switching frequency
+  DCDC_FSW_SEL 0x1150 at 0x08 -> ~24 dB of hiss into the AB13X; 0x0B (Linux's OTG value) is as quiet as the PC.
+  `otg.c` now sets 0x0B for the VBUS time and restores. `usbhost` keeps the FSW sweep (-DSPMI_ALLOW_FSW) as a tool.
+- passthru B3 run 1 (`8b62f695…`, hardware log): hiss gone (USER), Bluetooth plays (0 lost, 0 decode errors), but
+  grainy + slow: the resampler on cpu0 (uncached) starved the DSP. Fixed in `48aefecf…`: resampler + servo on the
+  engine core, cpu0 only mixes; GATE default -56.
+- passthru B3 run 2 (`48aefecf…`): USER "perfect"; 13 min, track 0 underruns / 0 resyncs, servo +-610 ppm.
+- Next action (proposed, waiting for the USER): C1 = PC control over Bluetooth: an L2CAP control channel on the
+  phone (encrypted links only) for list / upload .namb / select / set controls, `tools/btctl.py` (stdlib
+  AF_BLUETOOTH L2CAP socket) and a "Send to phone" button in tools/tonemgr.py. Then link-key persistence.
+- Also open: the de-click change (first in `24ea25d1`) is first heard in this run too; T2 (tones over USB at boot); a licence
   for this repository (none yet); permission to adapt ios-sweet's unlicensed code (so far re-implemented).

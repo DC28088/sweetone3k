@@ -41,3 +41,7 @@ int bt_acl_recv(uint8_t *out);			/* next ACL packet: handle+flags le16, length l
 int bt_acl_send(uint16_t handle, int first, const uint8_t *d, unsigned len);	/* waits for a controller buffer */
 int bt_acl_config(unsigned *mtu, unsigned *credits);	/* Read_Buffer_Size: ACL payload size and buffer count */
 const struct bt_stats *bt_stats(void);
+
+/* 1: bt.c and bthost.c print nothing (they run on a core that must not use the console) */
+extern volatile int bt_quiet;
+#define BT_LOG(...) do { if (!bt_quiet) kprintf(__VA_ARGS__); } while (0)

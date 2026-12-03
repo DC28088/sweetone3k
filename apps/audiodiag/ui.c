@@ -41,12 +41,13 @@
 #define CTL_H		150			/* row pitch */
 #define CTL_BH		124			/* button height */
 #define CTL_BW		170			/* - / + button width */
-#define STAT_Y		1640
+#define STAT_Y		1790
+#define STAT_H		190
 #define STOP_Y		2010
 #define STOP_H		250
 #define DB_RANGE	48			/* meters show -48..0 dBFS */
 
-enum { C_GAIN, C_GATE, C_VOL, NCTL };
+enum { C_GAIN, C_GATE, C_VOL, C_TRK, NCTL };
 
 #define SEL_W		150			/* capture selector buttons on the model card */
 
@@ -165,11 +166,11 @@ static void draw_scale(unsigned y)
 /* one control row: NAME   [ - ]   VALUE   [ + ] */
 static void draw_ctl(struct ui_shared *u, unsigned c)
 {
-	static const char *const name[NCTL] = { "GAIN", "GATE", "VOL" };
+	static const char *const name[NCTL] = { "GAIN", "GATE", "VOL", "TRACK" };
 	unsigned y = CTL_Y + c * CTL_H;
 	char b[24], *p = b;
-	int32_t v = c == C_GAIN ? u->gain_db : c == C_GATE ? u->gate_db : u->vol_db;
-	if (c == C_GATE && v == UI_GATE_OFF) {
+	int32_t v = c == C_GAIN ? u->gain_db : c == C_GATE ? u->gate_db : c == C_VOL ? u->vol_db : u->trk_db;
+	if ((c == C_GATE && v == UI_GATE_OFF) || (c == C_TRK && v == UI_TRK_OFF)) {
 		memcpy(b, "OFF", 4);
 	} else {
 		p = stoa(p, v);
@@ -197,7 +198,7 @@ static void status(struct ui_shared *u)
 	memcpy(p, "   GLITCHES ", 12), p += 12;
 	p = utoa(p, u->glitches, 1);
 	memcpy(p, "    ", 5);
-	fb_text(BTN_X + 30, STAT_Y + 30, 4, u->glitches ? M_YELLOW : WHITE, PANEL, b);
+	fb_text(BTN_X + 30, STAT_Y + 20, 4, u->glitches ? M_YELLOW : WHITE, PANEL, b);
 	p = b;
 	memcpy(p, "DSP ", 4), p += 4;
 	p = utoa(p, u->dsp_lat_us / 1000, 1);
@@ -206,7 +207,27 @@ static void status(struct ui_shared *u)
 	memcpy(p, " MS   ENGINE ", 13), p += 13;
 	p = utoa(p, u->eng_ok && !u->bypass ? u->eng_load_pm / 10 : 0, 1);
 	memcpy(p, "%   ", 5);
-	fb_text(BTN_X + 30, STAT_Y + 100, 4, WHITE, PANEL, b);
+	fb_text(BTN_X + 30, STAT_Y + 80, 4, WHITE, PANEL, b);
+	/* Bluetooth: what to do, or what plays */
+	static const char *const bts[] = { "BT OFF", "BT: PAIR / CONNECT \"SWEETONE3K\"", "BT: CONNECTED, PLAY MUSIC",
+					   "BT: PLAYING " };
+	uint32_t st = u->bt_state < 4 ? u->bt_state : 0;
+	p = b;
+	memcpy(p, bts[st], strlen(bts[st])), p += strlen(bts[st]);
+	if (st == 3) {
+		p = utoa(p, u->bt_rate / 1000, 1);
+		*p++ = '.';
+		p = utoa(p, u->bt_rate / 100 % 10, 1);
+		memcpy(p, " KHZ", 4), p += 4;
+		if (u->trk_drops) {
+			memcpy(p, ", DROPS ", 8), p += 8;
+			p = utoa(p, u->trk_drops, 1);
+		}
+	}
+	while (p < b + 36)
+		*p++ = ' ';
+	*p = 0;
+	fb_text(BTN_X + 30, STAT_Y + 140, 4, st == 3 ? M_GREEN : st ? WHITE : GREY, PANEL, b);
 }
 
 void ui_draw_all(struct ui_shared *u)
@@ -231,7 +252,7 @@ void ui_draw_all(struct ui_shared *u)
 	draw_scale(OUT_Y + MET_H + 6);
 	for (unsigned c = 0; c < NCTL; c++)
 		draw_ctl(u, c);
-	fb_fill(BTN_X, STAT_Y, BTN_W, 190, PANEL);
+	fb_fill(BTN_X, STAT_Y, BTN_W, STAT_H, PANEL);
 	status(u);
 	draw_stop(0);
 	if (!u->touch_ok)
@@ -295,6 +316,15 @@ static int ctl_tap(struct ui_shared *u, const struct touch_point *p)
 		} else if (c == C_VOL) {
 			int32_t v = u->vol_db + d * UI_VOL_STEP;
 			u->vol_db = v < UI_VOL_MIN ? UI_VOL_MIN : v > UI_VOL_MAX ? UI_VOL_MAX : v;
+		} else if (c == C_TRK) {		/* OFF below the lowest level */
+			int32_t v = u->trk_db;
+			if (v == UI_TRK_OFF)
+				v = d > 0 ? UI_TRK_MIN : UI_TRK_OFF;
+			else if (v + d * UI_TRK_STEP < UI_TRK_MIN)
+				v = UI_TRK_OFF;
+			else
+				v = v + d * UI_TRK_STEP > UI_TRK_MAX ? UI_TRK_MAX : v + d * UI_TRK_STEP;
+			u->trk_db = v;
 		} else {				/* OFF below the lowest threshold */
 			int32_t v = u->gate_db;
 			if (v == UI_GATE_OFF)

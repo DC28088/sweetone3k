@@ -5,6 +5,9 @@
 
 #define R_DCDC_RT	0x1110		/* bits 0-2: otg-fail, otg-oc-disable-sw, otg-oc-hiccup */
 #define R_OTG_CMD	0x1140		/* bit 0 OTG_EN */
+#define R_FSW		0x1150		/* DCDC_FSW_SEL: the boost's switching frequency (smb5-reg.h) */
+#define OTG_FSW		0x0b		/* Linux smb5 OTG value ("800 kHz"); the bootloader leaves 0x08, which puts ~24 dB
+					 * of hiss into the AB13X's input (noise run 2, 2026-12-03) */
 #define R_OTG_ILIM	0x1152		/* 500 mA + 500 mA x code (PM8150B table) */
 #define R_OTG_CFG	0x1153		/* bit 1 OTG_EN_SRC_CFG: 1 = Type-C hardware, 0 = software */
 #define R_USBIN_RT	0x1310		/* bit 4 VBUS present */
@@ -13,7 +16,7 @@
 #define R_MODE		0x1544		/* 2 sink only, 4 source only */
 
 static volatile int touched;
-static uint8_t mode_saved;
+static uint8_t mode_saved, fsw_saved;
 
 static int rd(struct otg *o, unsigned a, uint8_t *v)
 {
@@ -49,11 +52,13 @@ int otg_begin(struct otg *o)
 	o->t_begin = ticks(), o->t_on = o->t_off = 0;
 	if (otg_vbus_in() != 0)
 		return o->rc_begin = -1;		/* VBUS from outside (PC still in) or no answer */
-	if (rd(o, R_OTG_ILIM, &o->abl_ilim) || rd(o, R_OTG_CFG, &o->abl_otgcfg) || rd(o, R_MODE, &o->abl_mode))
+	if (rd(o, R_OTG_ILIM, &o->abl_ilim) || rd(o, R_OTG_CFG, &o->abl_otgcfg) || rd(o, R_MODE, &o->abl_mode) ||
+	    rd(o, R_FSW, &o->abl_fsw))
 		return o->rc_begin = -2;
-	mode_saved = o->abl_mode;
+	mode_saved = o->abl_mode, fsw_saved = o->abl_fsw;
 	touched = 1;
-	if (wr(R_OTG_CMD, 0) || wr(R_OTG_ILIM, 0) || wr(R_OTG_CFG, o->abl_otgcfg & ~2u) || wr(R_MODE, 4)) {
+	if (wr(R_OTG_CMD, 0) || wr(R_OTG_ILIM, 0) || wr(R_OTG_CFG, o->abl_otgcfg & ~2u) || wr(R_FSW, OTG_FSW) ||
+	    wr(R_MODE, 4)) {
 		otg_end(o);
 		return o->rc_begin = -3;
 	}
@@ -110,6 +115,7 @@ int otg_end(struct otg *o)
 	e |= wr(R_MODE, o->abl_mode);
 	e |= wr(R_OTG_CFG, o->abl_otgcfg);
 	e |= wr(R_OTG_ILIM, o->abl_ilim);
+	e |= wr(R_FSW, o->abl_fsw);
 	o->restored = !e;
 	if (!e)
 		touched = 0;
@@ -121,5 +127,6 @@ void otg_emergency(void)
 	if (touched) {
 		spmi_write(0, R_OTG_CMD, 0);
 		spmi_write(0, R_MODE, mode_saved);
+		spmi_write(0, R_FSW, fsw_saved);
 	}
 }

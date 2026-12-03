@@ -23,6 +23,7 @@ typedef void (*bthost_media_fn)(const uint8_t *sbc, unsigned len, unsigned frame
 
 int bthost_init(const char *name);		/* after bt_setup: name, class, SSP, event mask, EIR, scan on */
 void bthost_poll(void);
+void bthost_shutdown(void);			/* disconnect all, scan off */
 void bthost_on_media(bthost_media_fn fn);
 int bthost_streaming(void);			/* 1 while the source has the stream started */
 int bthost_connected(void);

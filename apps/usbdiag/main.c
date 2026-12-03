@@ -356,6 +356,30 @@ static int find_capture(struct xhci_audio *a)
 
 static uint64_t mf_total, mf_t0, mf_t1;
 
+#ifdef SPMI_ALLOW_FSW
+/* Noise test (2026-12-03): the boost's switching frequency (SMB5 DCDC_FSW_SEL 0x1150) stepped every 3 s through
+ * the values Linux's smb5-lib.c uses (raw 11 = its OTG setting "800 kHz"), the bootloader's value first and last */
+#define FSW_REG		0x1150
+#define FSW_SEG_MS	3000
+static const uint8_t fsw_vals[4] = { 0x0b, 0x07, 0x0f, 0x08 };
+static uint8_t fsw_abl, fsw_now, sdcdc5, otg_ilim_now;
+static int fsw_rd_rc = -99, fsw_wr_fail;
+static struct { uint8_t val, back; uint32_t pkt, ms; } fsw_seg[6];
+static unsigned fsw_nseg;
+static void fsw_set(uint8_t v, uint32_t ms)
+{
+	uint8_t back = 0xff;
+	if (spmi_write(0, FSW_REG, v) || spmi_read(0, FSW_REG, &back) || back != v)
+		fsw_wr_fail++;
+	if (fsw_nseg < 6) {
+		fsw_seg[fsw_nseg].val = v, fsw_seg[fsw_nseg].back = back;
+		fsw_seg[fsw_nseg].pkt = cap.pkts, fsw_seg[fsw_nseg].ms = ms;
+		fsw_nseg++;
+	}
+	fsw_now = v;
+}
+#endif
+
 static void capture(void)
 {
 	au_found = find_capture(&au);
@@ -367,8 +391,20 @@ static void capture(void)
 		uint64_t t = ticks(), tc = ticks();
 		uint32_t mf_last = xhci_mfindex();
 		mf_t0 = t;
+#ifdef SPMI_ALLOW_FSW
+		fsw_rd_rc = spmi_read(0, FSW_REG, &fsw_abl) | spmi_read(0, 0x11c4, &sdcdc5) | spmi_read(0, 0x1152, &otg_ilim_now);
+		fsw_now = fsw_abl;
+		fsw_seg[0].val = fsw_seg[0].back = fsw_abl, fsw_seg[0].pkt = 0, fsw_seg[0].ms = 0, fsw_nseg = 1;
+		unsigned fsw_k = 0;
+#endif
 		while (ms_since(t) < CAP_MS) {
 			xhci_audio_poll(on_packet);
+#ifdef SPMI_ALLOW_FSW
+			if (!fsw_rd_rc && fsw_k < 4 && ms_since(t) >= (fsw_k + 1) * FSW_SEG_MS) {
+				fsw_set(fsw_vals[fsw_k], (uint32_t)ms_since(t));
+				fsw_k++;
+			}
+#endif
 			uint32_t mf = xhci_mfindex();
 			mf_total += (mf - mf_last) & 0x3fff;
 			mf_last = mf;
@@ -381,6 +417,10 @@ static void capture(void)
 			}
 		}
 		mf_t1 = ticks();
+#ifdef SPMI_ALLOW_FSW
+		if (!fsw_rd_rc && fsw_now != fsw_abl)
+			fsw_set(fsw_abl, (uint32_t)ms_since(t));	/* restore the bootloader's value */
+#endif
 		win_close();
 	}
 	cap_t1 = (uint32_t)now_ms();
@@ -415,6 +455,13 @@ static void print_capture(void)
 	kprintf("CAPTURE: MFINDEX %lu MICROFRAMES/S (EXPECTED 8000)\n",
 		(unsigned long)(mf_t1 > mf_t0 ? mf_total * tick_hz() / (mf_t1 - mf_t0) : 0));
 	kprintf("CAPTURE: PEAK %u (-%u DBFS), RMS %u (-%u DBFS), DC %d\n", cap.peak, dbfs(cap.peak), rms, dbfs(rms), dc);
+#ifdef SPMI_ALLOW_FSW
+	kprintf("FSW TEST: READ RC %d; BOOTLOADER DCDC_FSW_SEL %x, ENG_SDCDC_CFG5 %x, OTG ILIM %x; %u WRITE FAILURES\n",
+		fsw_rd_rc, fsw_abl, sdcdc5, otg_ilim_now, fsw_wr_fail);
+	for (unsigned i = 0; i < fsw_nseg; i++)
+		kprintf("FSW SEGMENT %u: VALUE %x (READ BACK %x) FROM %u MS, PACKET %u\n", i, fsw_seg[i].val, fsw_seg[i].back,
+			fsw_seg[i].ms, fsw_seg[i].pkt);
+#endif
 	kprintf("LEVELS PER 100 MS (PEAK/RMS IN -DBFS), %u WINDOWS:\n", nwin);
 	for (unsigned i = 0; i < nwin; i += 10) {
 		kprintf("L %5u MS:", i * 100);

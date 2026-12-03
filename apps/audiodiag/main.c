@@ -732,6 +732,13 @@ void main(uint64_t dtb)
 		if (w)
 			fail("RPMH VOTE", w);
 	}
+#ifdef AUDIODIAG_PASSTHRU
+	/* Bluetooth before the ADSP: its setup holds this core ~3 s, which the ADSP's GLINK / FastRPC must not wait for */
+	head("BLUETOOTH: BACKING TRACK RECEIVER\n");
+	bt_rc = pt_bt_start();
+	kprintf("%5lu BLUETOOTH: RC %d STAGE %d%s\n", edge_ms(), bt_rc, bti.stage,
+		bt_rc ? " - NO BACKING TRACK" : ": DISCOVERABLE AS SWEETONE3K (BLUETOOTH CORE STARTED)");
+#endif
 	uint64_t out;
 	if (smp2p_out_create(&out))
 		fail("SMP2P OUT ITEM 429", 0);

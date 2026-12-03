@@ -957,3 +957,105 @@ SBC END 1227009 BYTES, 1598 LINES, SUM 99ae623      (tools/sbclog.py: 0 gaps, ch
   all worked on the first attempt; ~40 kB/s of SBC over the 3 Mbaud UART with 0 lost and 0 bad packets.
 - USER: "it paired and played music. no audio from the phone tho": expected, this stage only records. Next (B3):
   decode SBC on the phone and mix it into the headphone output under the guitar.
+
+## 2026-12-03: noise run 1: AB13X with nothing in its jack, on the phone vs on the PC
+
+Same AB13X, nothing in the guitar jack, mic volume 8191 (full) on both. Phone: `usbhost` image `6cba0ac7…`
+(15 s capture over our xHCI host, VBUS from the phone's OTG boost, PC unplugged). PC: `arecord -D hw:1,0`, 15 s.
+Recordings stay in `local/logs/` (`usbhost-noise-1.wav`, `pc-noise-1.wav`). OBSERVED (100 ms RMS windows, first
+second skipped):
+
+```text
+PC     median -69.1 dBFS, min -72.3 (louder windows only while the cable was being handled: first ~2.5 s, end)
+PHONE  median -45.2 dBFS, min -46.3, max -43.3: constant for all 14 s
+Band power, phone minus PC: 20-100 Hz +16 dB, 100-300 +19, 0.3-1 kHz +22, 1-3 kHz +28, 3-8 kHz +30,
+                            8-16 kHz +1, 16-24 kHz +1; no tone stands out (no line 10 dB above its neighbours)
+```
+
+- The phone side adds ~24 dB of broadband noise, only below ~8 kHz (the AB13X's voice-band input filter); above
+  8 kHz both match, so the AB13X's converter is equally quiet on both: the noise enters at its analog input.
+  GUESS: ripple on VBUS from the phone's OTG boost (light load) reaching the mic bias/input. Not yet tested.
+- The earlier PC figure (-69..-77 dBFS, 2026-12-01) matches this PC median.
+- Facts for the next step, from Linux's smb5 driver (LineageOS sm6150 kernel, smb5-reg.h / smb5-lib.c):
+  DCDC_FSW_SEL_REG 0x1150 (switching frequency; chg_freq_list raw 7/8/11/15; Linux sets its OTG value
+  "800 kHz" = raw 11 via freq_switcher when the boost current is set), DCDC_OTG_CURRENT_LIMIT 0x1152,
+  DCDC_OTG_CFG 0x1153, DCDC_ENG_SDCDC_CFG5 0x11C4 (BOOST_MODE_THRESH, Linux writes 0xC0). Our OTG code never
+  writes 0x1150. No PFM/PWM register in that header.
+
+## 2026-12-03: noise run 2: the OTG boost's switching frequency sets the hiss (fix found)
+
+`usbhost` image `54360060…` (`-DSPMI_ALLOW_FSW`): same as run 1 (AB13X, nothing in the jack, VBUS from the phone),
+and during the 15 s capture DCDC_FSW_SEL (0x1150) stepped every 3 s through the values of Linux's smb5 table, then
+restored. OBSERVED:
+
+```text
+FSW TEST: READ RC 0; BOOTLOADER DCDC_FSW_SEL 8, ENG_SDCDC_CFG5 77, OTG ILIM 0; 0 WRITE FAILURES
+0x1150 = 08 (bootloader)  0-3 s    100 ms RMS -45..-47 dBFS, peaks -34..-37
+0x1150 = 0B (Linux OTG)   3-6 s    -71..-75 dBFS (two windows -79), peaks -54..-68
+0x1150 = 07               6-9 s    -62..-63 dBFS
+0x1150 = 0F               9-12 s   -72..-79 dBFS
+0x1150 = 08 (restored)    12-15 s  -44..-46 dBFS
+RESULT: VBUS STEP OK ... ABL VALUES RESTORED YES
+```
+
+- The boost's switching frequency decides the hiss: with the bootloader's 0x08 the AB13X's input gets ~24 dB of
+  broadband noise; with 0x0B (the value Linux's smb5 driver uses for OTG) it is -72..-75 dBFS, as quiet as the
+  same adapter on the PC (-69 dBFS, run 1). Each change makes one ~100 ms click (-23..-28 dBFS peak).
+- Fix: `platform/otg.c` writes 0x1150 = 0x0B before VBUS goes on and restores the bootloader's value in
+  `otg_end` / `otg_emergency` (0x1150 added to the SPMI_ALLOW_OTG write whitelist). Passthru image `8b62f695…`
+  carries it; not yet heard with the guitar.
+- The gate default (-46 dB) was set against the old floor (muted strings -52 dBFS mean): probably too high now.
+
+## 2026-12-03: M5c `passthru` B3 run 1: hiss gone, Bluetooth track plays, but cpu0 overloaded (grainy, slow)
+
+Image `8b62f695…`: noise fix (boost FSW 0x0B) + B3 (Bluetooth up before the ADSP, host on cpu4, SBC decoding on
+the engine core, resampling + mixing on cpu0). The USER paired their phone, played a backing track and the guitar
+for 6.3 min. USER: "the hiss is completely gone. Bluetooth connects and plays music BUT its extremely grainy and
+slowed down, and makes the guitar sound grainy as well". OBSERVED:
+
+```text
+BLUETOOTH: RC 0 STAGE 12: DISCOVERABLE AS SWEETONE3K (BLUETOOTH CORE STARTED)
+OTG: BEGIN 0 (BOOST FSW 8 -> 0B), VBUS ON 381600 MS, OFF BECAUSE STOP TAPPED, RESTORED YES
+ENGINE (A2-FULL ON CPU6): 379858 BLOCKS OF 48, PER BLOCK MEAN 313 US MAX 460 US (BUDGET 1000 US), 0 INPUT OVERRUNS
+PART 1: GAIN X1024/256, 148631 WRITES, 17640 PADDED, 414960 TRIMMED, 675579 LIMITED
+CONTROLS AT THE END: GAIN 12 DB, GATE -56 DB, VOL -9 DB; GATE OPEN 74% OF THE TIME
+UI: ... 2489 GLITCHES
+BLUETOOTH: RC 0, CORE 4 JOB RC 0; 2 CONNECTIONS, 2 PAIRINGS (0 FAILED), 10 AVDTP COMMANDS, 3 STARTS, 3 SUSPENDS;
+  MEDIA 2191 PACKETS, 0 LOST, 0 BAD, 0 NOT QUEUED
+TRACK: DECODED 17528 SBC FRAMES (0 ERRORS, 0 PCM OVERRUNS) AT 44100 HZ, 2 CH, SLOWEST PACKET 348 US; 3 STARTS,
+  0 UNDERRUNS, 19 RESYNCS, 2069621 FRAMES OUT; SERVO -59..1000 PPM (NOW 542); TRACK LEVEL 0 DB
+per second while the track played (from s 93): WRITES 324..354 (normal 400 = 2.5 ms periods), TRIM ~7500
+  samples/s, LOOP-MAX 7-8 ms (before: 4)
+```
+
+- Noise fix confirmed by ear: no hiss.
+- Bluetooth inside the passthrough works: pairing, AVDTP, 0 lost packets, decoder 0 errors; decode costs <= 348 us
+  per packet on the engine core, inside its budget (block max 460 us of 1000).
+- Cause of the grainy, slow sound: the Catmull-Rom resampler ran per output frame on cpu0, whose memory is
+  uncached (MMU off): cpu0 filled only ~336 of 400 periods/s, so the DSP starved and the guitar FIFO was trimmed;
+  the track was consumed too slowly (servo at +1000 ppm, 19 resyncs). Fix (image `2822d1d4…` and later): the
+  resampler and servo run on the engine core, which keeps 20 ms of 48 kHz track ready; cpu0 only adds one word per
+  frame. GATE default -46 -> -56 dB (the USER's setting in this run).
+
+## 2026-12-03: M5c `passthru` B3 run 2: backing track over Bluetooth under the guitar, clean (USER: "perfect")
+
+Image `48aefecf…`: run 1 with the resampler + servo moved to the engine core, GATE default -56. 13 min (VBUS on
+792 s), the USER's phone streaming a backing track while they played. USER: "this is amazing its perfect".
+OBSERVED:
+
+```text
+ENGINE (A2-FULL ON CPU6): 787719 BLOCKS OF 48, PER BLOCK MEAN 319 US MAX 460 US (BUDGET 1000 US), 0 INPUT OVERRUNS
+PART 1: GAIN X1024/256, 316107 WRITES, 12624 PADDED, 240 TRIMMED, 1924549 LIMITED; WRITE-DONE GAP 1333..4876 US
+CONTROLS AT THE END: GAIN 24 DB, GATE -56 DB, VOL -9 DB; GATE OPEN 85% OF THE TIME
+UI: ... 36 TAPS; 2 AMP/BYPASS TOGGLES; 123 GLITCHES
+BLUETOOTH: RC 0, CORE 4 JOB RC 0; 2 CONNECTIONS, 2 PAIRINGS (0 FAILED), 12 AVDTP COMMANDS, 4 STARTS, 4 SUSPENDS;
+  MEDIA 24037 PACKETS, 0 LOST, 0 BAD, 0 NOT QUEUED
+TRACK: DECODED 192212 SBC FRAMES (1 ERRORS, 0 PCM OVERRUNS) AT 44100 HZ, 2 CH, SLOWEST PACKET 338 US; 4 STARTS,
+  0 UNDERRUNS, 0 RESYNCS, 26778821 FRAMES OUT (ENGINE CORE); SERVO -531..610 PPM (NOW -515); TRACK LEVEL 0 DB
+per second: WRITES 399-400 throughout, LOOP-MAX 3-4 ms, TRIM 0 except one second (120)
+```
+
+- The fix works: cpu0 keeps 400 periods/s with the track playing (run 1: ~336), no trimming, 0 track resyncs or
+  underruns over ~9.3 min of music; the clock servo stays within +-610 ppm (about 1 cent).
+- 123 glitches in 13 min (the previous models run: 322 in ~6 min); single padded periods, mostly at playback starts.
+- 1 SBC frame failed to decode in 192212 (skipped).

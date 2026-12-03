@@ -80,8 +80,14 @@ static int write_allowed(unsigned sid, unsigned addr)
 	if (addr == SPMI_PON_SOFT_RB_SPARE)		/* PM6150 PON reboot reason (Linux qcom-pon.c) */
 		return 1;
 #ifdef SPMI_ALLOW_OTG
-	/* usbvbus only: SMB5 OTG current limit, OTG enable source, OTG enable, Type-C power role (smb5-reg.h) */
-	if (addr == 0x1152 || addr == 0x1153 || addr == 0x1140 || addr == 0x1544)
+	/* usbvbus only: SMB5 switching frequency, OTG current limit, OTG enable source, OTG enable, Type-C power role
+	 * (smb5-reg.h) */
+	if (addr == 0x1150 || addr == 0x1152 || addr == 0x1153 || addr == 0x1140 || addr == 0x1544)
+		return 1;
+#endif
+#ifdef SPMI_ALLOW_FSW
+	/* noise test only: SMB5 DCDC_FSW_SEL (switching frequency; Linux smb5-lib.c chg_freq_list: 7, 8, 11, 15) */
+	if (addr == 0x1150)
 		return 1;
 #endif
 	return 0;

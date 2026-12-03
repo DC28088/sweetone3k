@@ -10,6 +10,8 @@
 #include "sys.h"
 #include "fb.h"
 #include "rpmh.h"
+
+volatile int bt_quiet;
 #include <string.h>
 
 #define GCC		0x00100000UL
@@ -158,10 +160,10 @@ static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] 
 
 static void hex(const char *what, const uint8_t *p, unsigned n)
 {
-	kprintf("BT %s:", what);
+	BT_LOG("BT %s:", what);
 	for (unsigned i = 0; i < n && i < 40; i++)
-		kprintf(" %02x", p[i]);
-	kprintf("%s\n", n > 40 ? " ..." : "");
+		BT_LOG(" %02x", p[i]);
+	BT_LOG("%s\n", n > 40 ? " ..." : "");
 }
 
 /* ---------------------------------------------------------------- clocks, pins, rails */
@@ -184,7 +186,7 @@ static int gpll0_check(struct bt_info *bi)
 	unsigned pd = (user >> 8) & 0xf, div = pd == 0 ? 1 : pd == 1 ? 2 : pd == 3 ? 4 : pd == 7 ? 8 : 0;
 	uint64_t main_hz = XO_HZ * (l & 0xffffu) + ((XO_HZ * frac) >> 16), even = div ? main_hz / div : 0;
 	bi->gpll0_hz = main_hz, bi->gpll0_even_hz = even;
-	kprintf("BT GPLL0: MODE %x L %u FRAC %x USER %x -> %lu HZ, EVEN %lu HZ\n", mode, l, frac, user,
+	BT_LOG("BT GPLL0: MODE %x L %u FRAC %x USER %x -> %lu HZ, EVEN %lu HZ\n", mode, l, frac, user,
 		(unsigned long)main_hz, (unsigned long)even);
 	if (!(mode & (1u << 31)))
 		return 0;
@@ -220,7 +222,7 @@ static void pins_uart(void)
 		uint32_t was = rd32(a), v = (was & ~0x1ffu) | (1u << 2) | pins[i].pull;	/* func qup03 = 1, 2 mA */
 		wr32(a, v);
 		dsb();
-		kprintf("BT GPIO %u (%s): %x -> %x\n", pins[i].pin, pins[i].role, was, rd32(a));
+		BT_LOG("BT GPIO %u (%s): %x -> %x\n", pins[i].pin, pins[i].role, was, rd32(a));
 	}
 }
 
@@ -229,13 +231,13 @@ static int rails_on(void)
 	for (unsigned i = 0; i < 4; i++) {
 		uint32_t addr, ao, al;
 		if (rpmh_lookup(rails[i].name, &addr, &ao, &al)) {
-			kprintf("BT RAIL %s: NOT IN CMD-DB\n", rails[i].name);
+			BT_LOG("BT RAIL %s: NOT IN CMD-DB\n", rails[i].name);
 			return -1;
 		}
 		/* voltage, mode (HPM), enable; never an off vote (it would drop ABL's vote too) */
 		int r1 = rpmh_write(addr + 0, rails[i].mv, 200), r2 = rpmh_write(addr + 8, 7, 200),
 		    r3 = rpmh_write(addr + 4, 1, 200);
-		kprintf("BT RAIL %s @%x: %u MV HPM ON (RC %d %d %d)\n", rails[i].name, addr, rails[i].mv, r1, r2, r3);
+		BT_LOG("BT RAIL %s @%x: %u MV HPM ON (RC %d %d %d)\n", rails[i].name, addr, rails[i].mv, r1, r2, r3);
 		if (r1 || r2 || r3)
 			return -2;
 		delay_ms(2);
@@ -329,18 +331,18 @@ static int set_baud(unsigned baud)
 			if (b.dfs_hz[l] >= unit && b.dfs_hz[l] % unit == 0 && b.dfs_hz[l] / unit <= 4095)
 				lvl = (int)l, div = (unsigned)(b.dfs_hz[l] / unit), hz = b.dfs_hz[l];
 		if (lvl < 0) {
-			kprintf("BT BAUD %u: NO DFS LEVEL FITS\n", baud);
+			BT_LOG("BT BAUD %u: NO DFS LEVEL FITS\n", baud);
 			return 0;
 		}
 		sel = (unsigned)lvl;
 	} else {
 		int r = pick_row(baud, &div);
 		if (r < 0) {
-			kprintf("BT BAUD %u: NO CLOCK ROW FITS\n", baud);
+			BT_LOG("BT BAUD %u: NO CLOCK ROW FITS\n", baud);
 			return 0;
 		}
 		if (b.rcg_row != (unsigned)r && !rcg_set_row((unsigned)r)) {
-			kprintf("BT BAUD %u: RCG ROW %d FAILED (CMD %x)\n", baud, r, gcc_rd(RCG));
+			BT_LOG("BT BAUD %u: RCG ROW %d FAILED (CMD %x)\n", baud, r, gcc_rd(RCG));
 			return 0;
 		}
 		b.rcg_row = (unsigned)r;
@@ -353,7 +355,7 @@ static int set_baud(unsigned baud)
 	b.baud = baud;
 	if (b.bi)
 		b.bi->baud = baud;
-	kprintf("BT UART %u BAUD: %lu HZ (%s %u) / DIV %u / OS %u\n", baud, (unsigned long)hz, b.dfs ? "DFS LEVEL" : "ROW",
+	BT_LOG("BT UART %u BAUD: %lu HZ (%s %u) / DIV %u / OS %u\n", baud, (unsigned long)hz, b.dfs ? "DFS LEVEL" : "ROW",
 		b.dfs ? sel : b.rcg_row, div, b.os);
 	return 1;
 }
@@ -400,7 +402,7 @@ static void rx_feed(uint8_t c)
 			}
 			if (b.ibs_log < 12) {
 				b.ibs_log++;
-				kprintf("BT IBS: RX %s\n", c == IBS_SLEEP_IND ? "SLEEP_IND" : c == IBS_WAKE_IND ? "WAKE_IND" : "WAKE_ACK");
+				BT_LOG("BT IBS: RX %s\n", c == IBS_SLEEP_IND ? "SLEEP_IND" : c == IBS_WAKE_IND ? "WAKE_IND" : "WAKE_ACK");
 			}
 			return;
 		}
@@ -475,7 +477,7 @@ static int tx(const uint8_t *p, unsigned len)
 			for (unsigned i = 0; i < 1000 && !(se_rd(SE_M_IRQ_STATUS) & M_CMD_ABORT); i++)
 				udelay(10);
 			se_wr(SE_M_IRQ_CLEAR, 0xffffffffu);
-			kprintf("BT UART TX OF %u BYTES TIMED OUT (IOS %x)\n", len, se_rd(SE_GENI_IOS));
+			BT_LOG("BT UART TX OF %u BYTES TIMED OUT (IOS %x)\n", len, se_rd(SE_GENI_IOS));
 			st.timeouts++;
 			return 0;
 		}
@@ -534,7 +536,7 @@ static void ibs_wake(void)
 	if (b.asleep) {
 		st.wake_fail++;
 		b.asleep = 0;
-		kprintf("BT IBS: NO ANSWER TO 3 WAKE ATTEMPTS, SENDING ANYWAY\n");
+		BT_LOG("BT IBS: NO ANSWER TO 3 WAKE ATTEMPTS, SENDING ANYWAY\n");
 	}
 	ibs_service();
 }
@@ -688,7 +690,7 @@ int bt_hci_cmd(uint16_t op, const uint8_t *par, unsigned plen, uint8_t *rsp, uns
 			return 0;
 		if (a == 3 || (!b.asleep && st.ibs_sleep == sleeps))	/* not a sleep race: wait the rest */
 			return a == 3 ? e : hci_wait(op, want, rsp, rlen, timeout_ms > 500 ? timeout_ms - 500 : 1);
-		kprintf("BT CMD %04x: NO REPLY AND THE CONTROLLER SLEPT: WAKE AND RESEND (%u/3)\n", op, a);
+		BT_LOG("BT CMD %04x: NO REPLY AND THE CONTROLLER SLEPT: WAKE AND RESEND (%u/3)\n", op, a);
 	}
 	return E_TIMEDOUT;
 }
@@ -713,12 +715,12 @@ static int evt_drain(const char *what)
 		const uint8_t *d = &b.rxq[pos + 3];
 		if (ev == 0x0e && el >= 4) {
 			if (d[3]) {
-				kprintf("BT FW %s: COMMAND COMPLETE %04x STATUS %x\n", what, le16(d + 1), d[3]);
+				BT_LOG("BT FW %s: COMMAND COMPLETE %04x STATUS %x\n", what, le16(d + 1), d[3]);
 				ok = 0;
 			} else
 				b.ev_cc++;
 		} else if (ev == 0xff && el >= 3 && d[0] == 0 && d[1] == EDL_TLV_DNLD_RES_EVT && d[2]) {
-			kprintf("BT FW %s: TLV VENDOR EVENT STATUS %x\n", what, d[2]);
+			BT_LOG("BT FW %s: TLV VENDOR EVENT STATUS %x\n", what, d[2]);
 			ok = 0;
 		} else if (++b.ev_other <= 6)
 			hex("EVENT DURING DOWNLOAD", &b.rxq[pos], 3 + el);
@@ -737,7 +739,7 @@ static int qca_version(struct bt_info *bi, uint16_t *patch_ver)
 	unsigned n = 0;
 	int e = bt_hci_cmd(EDL_PATCH_CMD, req, 1, r, &n, 1000);
 	if (e) {
-		kprintf("BT QCA VERSION: NO EVENT (%d)\n", e);
+		BT_LOG("BT QCA VERSION: NO EVENT (%d)\n", e);
 		return 0;
 	}
 	if (r[0] != 0xff || n < 16 || r[2] != EDL_CMD_REQ_RES_EVT || r[3] != EDL_APP_VER_RES_EVT) {
@@ -750,7 +752,7 @@ static int qca_version(struct bt_info *bi, uint16_t *patch_ver)
 	bi->soc_id = le32(r + 12);
 	uint32_t soc_ver = (bi->soc_id << 16) | bi->rom_ver;
 	bi->rom = ((soc_ver & 0xf00u) >> 4) | (soc_ver & 0xfu);
-	kprintf("BT QCA: PRODUCT %x PATCH %x ROM %x SOC %x -> FILES CRBTFW%02x.TLV / CRNV%02x.BIN\n", bi->product_id,
+	BT_LOG("BT QCA: PRODUCT %x PATCH %x ROM %x SOC %x -> FILES CRBTFW%02x.TLV / CRNV%02x.BIN\n", bi->product_id,
 		*patch_ver, bi->rom_ver, bi->soc_id, bi->rom, bi->rom);
 	return 1;
 }
@@ -776,12 +778,12 @@ static int local_version(struct bt_info *bi, const char *when)
 	unsigned n = 0;
 	int e = bt_hci_cmd(0x1001, 0, 0, r, &n, 1000);
 	if (e || r[0] != 0x0e || n < 14 || r[5]) {
-		kprintf("BT READ LOCAL VERSION (%s): FAILED (%d)\n", when, e);
+		BT_LOG("BT READ LOCAL VERSION (%s): FAILED (%d)\n", when, e);
 		return 0;
 	}
 	bi->hci_ver = r[6], bi->hci_rev = le16(r + 7), bi->lmp_ver = r[9], bi->manufacturer = le16(r + 10),
 	bi->lmp_sub = le16(r + 12);
-	kprintf("BT LOCAL VERSION (%s): HCI %u REV %x, LMP %u SUB %x, MANUFACTURER %x\n", when, bi->hci_ver, bi->hci_rev,
+	BT_LOG("BT LOCAL VERSION (%s): HCI %u REV %x, LMP %u SUB %x, MANUFACTURER %x\n", when, bi->hci_ver, bi->hci_rev,
 		bi->lmp_ver, bi->lmp_sub, bi->manufacturer);
 	return 1;
 }
@@ -831,7 +833,7 @@ static int nvm_edit(uint8_t *fw, uint32_t size, int code, int ibs)
 		if (n > best_n)
 			best_n = n, best_start = start, i17 = a, i27 = c;
 	}
-	kprintf("BT NVM: %u BYTES, TYPE %u, %u TAGS FROM %u, HCI TAG AT %u, DEEP SLEEP TAG AT %u\n", size, tl & 0xff,
+	BT_LOG("BT NVM: %u BYTES, TYPE %u, %u TAGS FROM %u, HCI TAG AT %u, DEEP SLEEP TAG AT %u\n", size, tl & 0xff,
 		best_n, best_start, i17, i27);
 	if (best_n < 3)
 		return 0;
@@ -839,12 +841,12 @@ static int nvm_edit(uint8_t *fw, uint32_t size, int code, int ibs)
 		uint8_t *t = fw + i17 + 12, o0 = t[0], o2 = t[2];
 		t[0] = ibs ? (t[0] | 0x80) : (t[0] & 0x7f);
 		t[2] = (uint8_t)code;			/* data[1] is another UART setting: keep it */
-		kprintf("BT NVM HCI TAG: DATA0 %x -> %x, DATA1 %x KEPT, DATA2 (BAUD) %x -> %x\n", o0, t[0], t[1], o2, t[2]);
+		BT_LOG("BT NVM HCI TAG: DATA0 %x -> %x, DATA1 %x KEPT, DATA2 (BAUD) %x -> %x\n", o0, t[0], t[1], o2, t[2]);
 	}
 	if (i27 && le16(fw + i27 + 2) >= 1) {
 		uint8_t *t = fw + i27 + 12, o = t[0];
 		t[0] = ibs ? (t[0] | 1) : (t[0] & ~1u);
-		kprintf("BT NVM DEEP SLEEP: %x -> %x\n", o, t[0]);
+		BT_LOG("BT NVM DEEP SLEEP: %x -> %x\n", o, t[0]);
 	}
 	return 1;
 }
@@ -858,7 +860,7 @@ static int send_tlv(const char *what, const uint8_t *fw, uint32_t size, unsigned
 	unsigned n, segs = (size + TLV_SEG - 1) / TLV_SEG, seg = 0, pct = 25;
 	uint64_t t0 = ticks();
 	b.rxn = 0, b.ev_cc = b.ev_other = 0, b.extra_us = 500000;
-	kprintf("BT FW %s: %u BYTES, %u SEGMENTS, MODE %u\n", what, size, segs, mode);
+	BT_LOG("BT FW %s: %u BYTES, %u SEGMENTS, MODE %u\n", what, size, segs, mode);
 	for (uint32_t off = 0; off < size; seg++) {
 		unsigned len = size - off < TLV_SEG ? size - off : TLV_SEG;
 		int last = off + len >= size || len < TLV_SEG;
@@ -867,12 +869,12 @@ static int send_tlv(const char *what, const uint8_t *fw, uint32_t size, unsigned
 		for (unsigned i = 0; i < len; i++)
 			cmd[2 + i] = fw[off + i];
 		if (!hci_send(EDL_PATCH_CMD, cmd, len + 2)) {
-			kprintf("BT FW %s: SEGMENT %u/%u: TX FAILED\n", what, seg + 1, segs);
+			BT_LOG("BT FW %s: SEGMENT %u/%u: TX FAILED\n", what, seg + 1, segs);
 			goto fail;
 		}
 		if (m == 0 || m == 2) {
 			if (hci_wait(EDL_PATCH_CMD, W_VSE, r, &n, last ? 10000 : 2000)) {
-				kprintf("BT FW %s: SEGMENT %u/%u: NO VENDOR EVENT\n", what, seg + 1, segs);
+				BT_LOG("BT FW %s: SEGMENT %u/%u: NO VENDOR EVENT\n", what, seg + 1, segs);
 				goto fail;
 			}
 			if (n < 5 || r[2] != EDL_CMD_REQ_RES_EVT || r[3] != EDL_TLV_DNLD_RES_EVT || r[4]) {
@@ -884,16 +886,16 @@ static int send_tlv(const char *what, const uint8_t *fw, uint32_t size, unsigned
 			goto fail;
 		off += len;
 		while (pct <= 100 && (seg + 1) * 100 >= segs * pct) {
-			kprintf("BT FW %s: %u%% (%u/%u)\n", what, pct, seg + 1, segs);
+			BT_LOG("BT FW %s: %u%% (%u/%u)\n", what, pct, seg + 1, segs);
 			pct += 25;
 		}
 	}
 	b.extra_us = 0;
-	kprintf("BT FW %s: DONE IN %lu MS (%u CMD COMPLETE, %u OTHER EVENTS)\n", what, ms_since(t0), b.ev_cc, b.ev_other);
+	BT_LOG("BT FW %s: DONE IN %lu MS (%u CMD COMPLETE, %u OTHER EVENTS)\n", what, ms_since(t0), b.ev_cc, b.ev_other);
 	return 1;
 fail:
 	b.extra_us = 0;
-	kprintf("BT FW %s: FAILED AFTER %u/%u SEGMENTS\n", what, seg, segs);
+	BT_LOG("BT FW %s: FAILED AFTER %u/%u SEGMENTS\n", what, seg, segs);
 	return 0;
 }
 
@@ -905,7 +907,7 @@ int bt_open(struct bt_info *bi)
 	bi->stage = 1;
 	gcc_wr(GCC_VOTE, gcc_rd(GCC_VOTE) | VOTE_BITS);
 	if (!branch_on(CBCR_M_AHB) || !branch_on(CBCR_S_AHB) || !branch_on(CBCR_S3)) {
-		kprintf("BT CLOCKS: BRANCHES OFF (M_AHB %x S_AHB %x S3 %x)\n", gcc_rd(CBCR_M_AHB), gcc_rd(CBCR_S_AHB),
+		BT_LOG("BT CLOCKS: BRANCHES OFF (M_AHB %x S_AHB %x S3 %x)\n", gcc_rd(CBCR_M_AHB), gcc_rd(CBCR_S_AHB),
 			gcc_rd(CBCR_S3));
 		return -1;
 	}
@@ -913,28 +915,28 @@ int bt_open(struct bt_info *bi)
 	if (!gpll0_check(bi))
 		return -2;
 	b.dfs = bi->dfs = gcc_rd(RCG + 0x14) & 1u;
-	kprintf("BT S3 RCG: CMD %x CFG %x DFS %x\n", gcc_rd(RCG), gcc_rd(RCG + 4), gcc_rd(RCG + 0x14));
+	BT_LOG("BT S3 RCG: CMD %x CFG %x DFS %x\n", gcc_rd(RCG), gcc_rd(RCG + 4), gcc_rd(RCG + 0x14));
 	if (b.dfs)
 		for (unsigned l = 0; l < 8; l++) {
 			b.dfs_hz[l] = dfs_level_hz(l);
-			kprintf("BT S3 DFS LEVEL %u: %lu HZ\n", l, (unsigned long)b.dfs_hz[l]);
+			BT_LOG("BT S3 DFS LEVEL %u: %lu HZ\n", l, (unsigned long)b.dfs_hz[l]);
 		}
 	bi->stage = 3;
 	pins_uart();
 	bi->se_fw = se_rd(SE_FW_REV);
 	if (((bi->se_fw >> 8) & 0xff) != PROTO_UART) {
-		kprintf("BT SE3: PROTOCOL %u, NOT UART (FW REV %x)\n", (bi->se_fw >> 8) & 0xff, bi->se_fw);
+		BT_LOG("BT SE3: PROTOCOL %u, NOT UART (FW REV %x)\n", (bi->se_fw >> 8) & 0xff, bi->se_fw);
 		return -3;
 	}
 	if (se_rd(SE_STATUS) & (ST_M_ACTIVE | ST_S_ACTIVE)) {
-		kprintf("BT SE3: BUSY (STATUS %x)\n", se_rd(SE_STATUS));
+		BT_LOG("BT SE3: BUSY (STATUS %x)\n", se_rd(SE_STATUS));
 		return -4;
 	}
 	bi->qup_ver = rd32(QUP0 + 4);
 	b.os = bi->os = (bi->qup_ver && bi->qup_ver != 0xffffffffu && bi->qup_ver >= 0x20050000u) ? 16 : 32;
 	bi->tx_depth = (se_rd(SE_HW_PARAM_0) >> 16) & 0x3f;
 	bi->rx_depth = (se_rd(SE_HW_PARAM_1) >> 16) & 0x3f;
-	kprintf("BT SE3: FW %x, QUP %x (OVERSAMPLING %u), FIFO TX %u RX %u WORDS\n", bi->se_fw, bi->qup_ver, b.os,
+	BT_LOG("BT SE3: FW %x, QUP %x (OVERSAMPLING %u), FIFO TX %u RX %u WORDS\n", bi->se_fw, bi->qup_ver, b.os,
 		bi->tx_depth, bi->rx_depth);
 	if (bi->tx_depth < 8 || bi->rx_depth < 8)
 		return -5;
@@ -973,7 +975,7 @@ int bt_open(struct bt_info *bi)
 				ok = b.dfs_hz[l] && b.dfs_hz[l] % ((uint64_t)plan[i] * b.os) == 0;
 		} else
 			ok = pick_row(plan[i], &div) >= 0;
-		kprintf("BT BAUD PLAN %u: %s\n", plan[i], ok ? "EXACT" : "NO EXACT CLOCK");
+		BT_LOG("BT BAUD PLAN %u: %s\n", plan[i], ok ? "EXACT" : "NO EXACT CLOCK");
 		if (!ok)
 			return -6;
 	}
@@ -994,7 +996,7 @@ int bt_power_on(struct bt_info *bi)
 	pulse(PULSE_ON);
 	flow(1);
 	rx_poll();
-	kprintf("BT POWER-ON PULSE SENT: %u STRAY RX BYTES, IOS %x\n", b.rxn, se_rd(SE_GENI_IOS));
+	BT_LOG("BT POWER-ON PULSE SENT: %u STRAY RX BYTES, IOS %x\n", b.rxn, se_rd(SE_GENI_IOS));
 	b.rxn = 0;
 	bi->stage = 7;
 	return 0;
@@ -1007,7 +1009,7 @@ int bt_setup(struct bt_info *bi, const uint8_t *patch, uint32_t plen, const uint
 	unsigned n = 0;
 	int e = bt_hci_cmd(0x0c03, 0, 0, r, &n, 1000);		/* HCI Reset at 115200 */
 	if (e)
-		kprintf("BT HCI RESET (ROM): NO EVENT (%d)\n", e);
+		BT_LOG("BT HCI RESET (ROM): NO EVENT (%d)\n", e);
 	else
 		hex("HCI RESET (ROM)", r, n);
 	local_version(bi, "ROM");
@@ -1015,11 +1017,11 @@ int bt_setup(struct bt_info *bi, const uint8_t *patch, uint32_t plen, const uint
 		return -1;
 	bi->stage = 8;
 	if (nlen > sizeof(nvm_copy) || plen < 28 || (le32(patch) & 0xff) != 1) {
-		kprintf("BT FW: BAD FILES (PATCH %u BYTES TYPE %u, NVM %u BYTES)\n", plen, plen ? le32(patch) & 0xff : 0, nlen);
+		BT_LOG("BT FW: BAD FILES (PATCH %u BYTES TYPE %u, NVM %u BYTES)\n", plen, plen ? le32(patch) & 0xff : 0, nlen);
 		return -2;
 	}
 	unsigned mode = patch[14] <= 3 ? patch[14] : 0;
-	kprintf("BT PATCH FILE: %u BYTES, MODE %u, PRODUCT %x, ROM BUILD %x, PATCH VERSION %x\n", plen, patch[14],
+	BT_LOG("BT PATCH FILE: %u BYTES, MODE %u, PRODUCT %x, ROM BUILD %x, PATCH VERSION %x\n", plen, patch[14],
 		le16(patch + 16), le16(patch + 18), le16(patch + 20));
 	memcpy(nvm_copy, nvm, nlen);
 	if (!nvm_edit(nvm_copy, nlen, baud_code(oper_baud), ibs))
@@ -1040,7 +1042,7 @@ int bt_setup(struct bt_info *bi, const uint8_t *patch, uint32_t plen, const uint
 	}
 	e = bt_hci_cmd(0x0c03, 0, 0, r, &n, 10000);	/* qca_send_reset: 10 s like Linux */
 	if (e) {
-		kprintf("BT HCI RESET AFTER DOWNLOAD: NO EVENT (%d), IOS %x\n", e, se_rd(SE_GENI_IOS));
+		BT_LOG("BT HCI RESET AFTER DOWNLOAD: NO EVENT (%d), IOS %x\n", e, se_rd(SE_GENI_IOS));
 		return -7;
 	}
 	hex("HCI RESET (PATCHED)", r, n);
@@ -1051,7 +1053,7 @@ int bt_setup(struct bt_info *bi, const uint8_t *patch, uint32_t plen, const uint
 		return -8;
 	e = bt_hci_cmd(0x1009, 0, 0, r, &n, 1000);	/* Read_BD_ADDR */
 	if (e || r[0] != 0x0e || n < 12 || r[5]) {
-		kprintf("BT READ BD_ADDR FAILED (%d)\n", e);
+		BT_LOG("BT READ BD_ADDR FAILED (%d)\n", e);
 		return -9;
 	}
 	for (unsigned i = 0; i < 6; i++)
