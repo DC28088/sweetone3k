@@ -23,3 +23,6 @@ unsigned fb_row(void);
 void fb_putc(char c);
 void fb_puts(const char *s);
 void kprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void fb_mute(int on);		/* 1: console output to the log ring only (a UI owns the screen) */
+void fb_fill(unsigned x, unsigned y, unsigned w, unsigned h, uint32_t color);
+unsigned fb_text(unsigned x, unsigned y, unsigned scale, uint32_t fg, uint32_t bg, const char *str);

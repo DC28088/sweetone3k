@@ -14,9 +14,12 @@
 #include "../../platform/spmi.h"
 #include "../../platform/mmu.h"
 #include "engine.h"
+#include "ui.h"
+#include "../../platform/touch.h"
 
 #define PT_PARTS	1		/* parts[] below; A/B comparisons (runs 4-6) = more entries */
-#define PT_PART_MS	120000
+#define PT_PART_MS	1800000		/* at most 30 min; the STOP button ends it (no touch: PT_NOTOUCH_MS) */
+#define PT_NOTOUCH_MS	120000
 #define PT_MS		(PT_PARTS * PT_PART_MS)
 #define PT_VBUS_MAX	(PT_MS + 25000)	/* VBUS time limit (enumeration + passthrough + teardowns) */
 #define PT_DIGITAL_DB	0		/* WCD RX digital volume (run 2 at -10 dB: "faint") */
@@ -29,6 +32,7 @@
 #define PT_FADE		9600		/* 200 ms fade-in of the output */
 #define FIFO_N		16384u		/* power of two */
 #define PT_SECS		(PT_MS / 1000 + 2 * PT_PARTS + 2)
+#define UI_CORE		3		/* the UI's core: screen + touchscreen */
 
 void app_emergency(void) { otg_emergency(); }
 
@@ -70,7 +74,8 @@ static struct part_stats {
 	int64_t lat_sum_us;
 	uint64_t st_last_us;
 	const char *why;
-	int no_engine;
+	int no_engine, stopped;
+	uint32_t toggles;
 } ps[PT_PARTS];
 
 static struct pt_sec {
@@ -83,12 +88,87 @@ static struct pt_sec {
 } sec[PT_SECS];
 static unsigned nsec;
 
+static struct ui_shared ui;
+static int touch_rc = -99, ui_rc = -99, ui_bypass;	/* ui_bypass: the routing cpu0 has applied */
+static uint32_t lv_in, lv_out, lv_lim, glitches;
+static int32_t lat_last_us;
+
+static const uint32_t db_q12[61] = {	/* 10^(dB/20) x 4096, dB = -30..+30 */
+	130, 145, 163, 183, 205, 230, 258, 290, 325, 365,
+	410, 460, 516, 579, 649, 728, 817, 917, 1029, 1154,
+	1295, 1453, 1631, 1830, 2053, 2303, 2584, 2900, 3254, 3651,
+	4096, 4596, 5157, 5786, 6492, 7284, 8173, 9170, 10289, 11544,
+	12953, 14533, 16306, 18296, 20529, 23034, 25844, 28997, 32536, 36506,
+	40960, 45958, 51566, 57858, 64917, 72838, 81726, 91698, 102887, 115441,
+	129527,
+};
+static uint32_t db_lin(int32_t db) { return db_q12[(db < -30 ? -30 : db > 30 ? 30 : db) + 30]; }
+
+/*
+ * Noise gate on the raw input (before the drive and the amp model): envelope = |x| averaged over ~10 ms (one
+ * pole, 512 samples), open above the threshold, close 4 dB lower after a 60 ms hold; gain rises in 1 ms and falls
+ * over 100 ms. Thresholds from the measured AB13X floor (muted strings: -52 dBFS mean, playing p10: -41).
+ */
+#define GATE_HYST_DB	4
+#define GATE_HOLD	7200		/* samples, 150 ms (UI run 2: 60 ms + 100 ms linear "cuts off very sharply") */
+#define GATE_ATT	341		/* Q15 per sample: 0 -> 1 in 96 samples (2 ms) */
+#define GATE_REL_SHIFT	12		/* release: exponential, tau 4096 samples (85 ms): -40 dB after ~400 ms */
+static struct {
+	int32_t db;			/* threshold the state below was computed for */
+	uint64_t env, open_thr, close_thr;	/* Q8 mean |x| */
+	uint32_t g, hold;		/* Q15 gain */
+	int open;
+	uint32_t open_samples, samples;
+} gt = { .db = 1 };
+static int32_t gain_db_cur = 99;
+static uint32_t gain_q12 = 4096;
+
+static uint64_t mean_thr_q8(int32_t db)	/* 32768 x 10^(db/20), Q8 */
+{
+	uint64_t t = 32768ull << 24;
+	for (int32_t k = 0; k < -db && k < 120; k++)
+		t = t * 58409 >> 16;
+	return t >> 16;
+}
+
+static int32_t gate(int32_t v)
+{
+	int32_t db = ui.gate_db;
+	if (db == UI_GATE_OFF) {
+		gt.open = 1, gt.g = 32768;
+		return v;
+	}
+	if (db != gt.db) {
+		gt.db = db;
+		gt.open_thr = mean_thr_q8(db);
+		gt.close_thr = mean_thr_q8(db - GATE_HYST_DB);
+	}
+	uint64_t a = (uint64_t)(v < 0 ? -v : v) << 8;
+	gt.env = a > gt.env ? gt.env + ((a - gt.env) >> 9) : gt.env - ((gt.env - a) >> 9);
+	if (gt.env > gt.open_thr || (gt.open && gt.env > gt.close_thr)) {
+		gt.open = 1;
+		gt.hold = GATE_HOLD;
+	} else if (gt.hold) {
+		gt.hold--;
+	} else {
+		gt.open = 0;
+	}
+	if (gt.open)
+		gt.g = gt.g + GATE_ATT > 32768 ? 32768 : gt.g + GATE_ATT;
+	else
+		gt.g = gt.g > 1 ? gt.g - (gt.g >> GATE_REL_SHIFT) - 1 : 0;
+	gt.samples++;
+	gt.open_samples += (uint32_t)gt.open;
+	return (int32_t)(((int64_t)v * gt.g) >> 15);
+}
+
 static uint32_t fifo_level(void) { return f_head - f_tail; }
 
 static void cap_packet(const uint8_t *p, unsigned len, unsigned cc)
 {
 	if (!p || (cc != 1 && cc != 13)) {
 		pt.cc_bad++;
+		glitches++;
 		sec[nsec].bad++;
 		if (!p)
 			return;
@@ -108,7 +188,15 @@ static void cap_packet(const uint8_t *p, unsigned len, unsigned cc)
 		uint16_t a = (uint16_t)(v < 0 ? -(int32_t)v : v);
 		if (a > s->peak_in)
 			s->peak_in = a;
+		if (a > lv_in)
+			lv_in = a;
 		pt.samples_in++;
+		if (ui.gain_db != gain_db_cur) {
+			gain_db_cur = ui.gain_db;
+			gain_q12 = db_lin(gain_db_cur);
+		}
+		int32_t g = (int32_t)(((int64_t)gate(v) * gain_q12) >> 12);	/* gate, then drive */
+		v = (int16_t)(g > 32767 ? 32767 : g < -32767 ? -32767 : g);
 		if (route_engine) {
 			EXC->in[eng_in_head++ & (ENG_RING - 1)] = v;
 			continue;
@@ -141,6 +229,7 @@ static void eng_pull(void)
 }
 
 /* one period (cur_frames stereo frames) from the FIFO into a PCM slot */
+#define PT_REFADE	240			/* frames (5 ms) of fade-in after a gap */
 static uint32_t fade_n;
 static void fill_slot(unsigned slot)
 {
@@ -153,27 +242,36 @@ static void fill_slot(unsigned slot)
 		f_tail += d;
 	}
 	static int16_t last;
+	static uint32_t refade = PT_REFADE;
 	uint8_t *o = pcm_mem + slot * SWEET_PCM_STRIDE;
 	unsigned pad = 0;
 	for (unsigned f = 0; f < cur_frames; f++) {
 		int32_t v;
-		if (f_tail != f_head)
+		if (f_tail != f_head) {
 			v = last = fifo[f_tail++ & (FIFO_N - 1)];
-		else
-			v = last, pad++;
-		v = v * (int32_t)parts[cur_part].gain_q8 / 256;
+			if (refade < PT_REFADE)		/* back after a gap: fade in */
+				v = v * (int32_t)refade++ / PT_REFADE;
+		} else {				/* a gap (e.g. a capture switch): fade the held sample out */
+			v = last, pad++, refade = 0;
+			last = (int16_t)(last * 31 / 32);
+		}
+		v = (int32_t)(((int64_t)v * (route_engine ? parts[cur_part].gain_q8 : 512) * db_lin(ui.vol_db)) >> 20);
+		/* amp x4, bypass (clean) x2, then VOL; Q8 x Q12 */
 		int32_t a = v < 0 ? -v : v;
 		if (a > PT_KNEE) {			/* soft limiter: knee + d * R / (d + R) never reaches R */
 			int32_t d = a - PT_KNEE, r = 32767 - PT_KNEE;
 			a = PT_KNEE + (int32_t)((int64_t)d * r / (d + r));
 			v = v < 0 ? -a : a;
 			q->clipped++;			/* counts limited samples */
+			lv_lim = 1;
 		}
 		if (fade_n < PT_FADE)
 			v = v * (int32_t)fade_n / PT_FADE;
 		uint16_t av = (uint16_t)(v < 0 ? -v : v);
 		if (av > sec[nsec].out_peak)
 			sec[nsec].out_peak = av;
+		if (av > lv_out)
+			lv_out = av;
 		fade_n++;
 		uint16_t u = (uint16_t)(int16_t)v;
 		o[f * 4 + 0] = o[f * 4 + 2] = (uint8_t)u;
@@ -181,6 +279,8 @@ static void fill_slot(unsigned slot)
 	}
 	q->pad += pad;
 	sec[nsec].pad += (uint16_t)pad;
+	if (fade_n > 48000 && (pad || lvl > cur_frames + PT_SLACK + 96))	/* after the first second */
+		glitches++;
 	q->writes++;
 	sec[nsec].writes++;
 }
@@ -227,6 +327,7 @@ static int pt_apr_hook(const struct sweet_apr_msg *m)
 		if (!q->st_n || lat > q->lat_max_us)
 			q->lat_max_us = lat;
 		q->lat_sum_us += lat;
+		lat_last_us = lat;
 		q->st_n++;
 	}
 	return 1;
@@ -298,21 +399,68 @@ static int adsp_fatal(void)
 	return 0;
 }
 
-/* Copy the capture to the engine's private region, build its one-core map, start cpu6 and post engine_job;
- * returns 0 once the engine reports READY (weights loaded and prewarmed). */
-static int eng_start(const char *namb_name)
+/* The captures in the payload: the user's own (local/models -> "m/X.namb") first, then upstream's two examples. */
+static unsigned nmodels;
+
+static void models_scan(void)
 {
-	struct payload_file f;
-	if (!g_payload || payload_find(g_payload, namb_name, &f))
-		return -1;
-	if (f.size > ENG_NAMB_MAX)
-		return -2;
-	memcpy((void *)(ENG_WB_PA + ENG_NAMB_OFF), f.data, (size_t)f.size);
-	memset((void *)EXC, 0, sizeof(*EXC));
-	EXC->namb_len = (uint32_t)f.size;
-	EXC->in_gain_q16 = 65536;			/* model input: the AB13X level as captured */
-	EXC->out_gain_q16 = 32768;			/* model output x 0.5 (headroom; x2 again before the limiter) */
+	nmodels = 0;
+	uint32_t n = g_payload ? payload_count(g_payload) : 0;
+	for (int pass = 0; pass < 2; pass++)
+		for (uint32_t i = 0; i < n && nmodels < UI_MODELS; i++) {
+			const char *nm;
+			struct payload_file f;
+			if (payload_entry(g_payload, i, &nm, &f) || f.size > ENG_STAGE_MAX)
+				continue;
+			size_t l = strlen(nm);
+			if (l < 6 || strcmp(nm + l - 5, ".namb"))
+				continue;
+			int user = nm[0] == 'm' && nm[1] == '/';
+			if (user != (pass == 0))
+				continue;
+			char *o = (char *)ui.model_name[nmodels];
+			if (!strcmp(nm, "a2full.namb"))
+				memcpy(o, "A2-FULL EXAMPLE", 16);
+			else if (!strcmp(nm, "a2lite.namb"))
+				memcpy(o, "A2-LITE EXAMPLE", 16);
+			else {				/* "m/My Capture.namb" -> "MY CAPTURE" */
+				const char *q = nm + (user ? 2 : 0);
+				size_t k = 0, e = l - 5 - (size_t)(q - nm);
+				for (; k < e && k < sizeof(ui.model_name[0]) - 1; k++) {
+					char c = q[k];
+					o[k] = c >= 'a' && c <= 'z' ? (char)(c - 32) : c == '_' ? ' ' : c;
+				}
+				o[k] = 0;
+			}
+			ui.model_data[nmodels] = f.data;
+			ui.model_len[nmodels] = (uint32_t)f.size;
+			nmodels++;
+		}
+	ui.nmodels = nmodels;
+}
+
+/* Stage capture k (non-cacheable staging area) and ask the engine to load it. Any MMU-off core may call this. */
+static void eng_stage(unsigned k)
+{
+	memcpy((void *)(ENG_NC_PA + ENG_STAGE_OFF), ui.model_data[k], ui.model_len[k]);
+	EXC->load_len = ui.model_len[k];
 	dsb();
+	EXC->load_req = EXC->load_req + 1;
+	dsb();
+}
+
+/* Build the engine core's one-core map, start cpu6 and post engine_job with capture 0 staged; returns 0 once the
+ * engine reports READY (weights loaded and prewarmed). */
+static int eng_start(void)
+{
+	models_scan();
+	if (!nmodels)
+		return -1;
+	memset((void *)EXC, 0, sizeof(*EXC));
+	EXC->in_gain_q16 = 65536;			/* model input: the AB13X level as captured (drive: GAIN) */
+	EXC->out_gain_q16 = 32768;			/* model output x 0.5 (headroom; x4 again before the limiter) */
+	eng_stage(0);
+	ui.model_idx = 0;
 	eng_ttbr = mmu_build_engine((uint64_t)(uintptr_t)_head, (uint64_t)(uintptr_t)_end);
 	if (!eng_ttbr)
 		return -3;
@@ -324,9 +472,12 @@ static int eng_start(const char *namb_name)
 	uint64_t t = ticks();
 	while (ms_since(t) < 3000 && EXC->state != ENG_READY && EXC->state != ENG_FAILED)
 		edge_poll(5);
-	kprintf("%5lu ENGINE CPU%u: STATE %u ERR %u NAMB %u (%u WEIGHTS), PREWARM %lu US, %lu MS AFTER THE START\n", edge_ms(),
-		ENG_CORE, EXC->state, EXC->err, EXC->namb_status, EXC->weight_count,
-		(unsigned long)((uint64_t)EXC->prewarm_ticks * 1000000 / tick_hz()), ms_since(t));
+	kprintf("%5lu ENGINE CPU%u: STATE %u ERR %u NAMB %u KIND %u (%u WEIGHTS), LOAD %lu US, %lu MS AFTER THE START; "
+		"%u CAPTURES:", edge_ms(), ENG_CORE, EXC->state, EXC->err, EXC->namb_status, EXC->kind, EXC->weight_count,
+		(unsigned long)((uint64_t)EXC->load_ticks * 1000000 / tick_hz()), ms_since(t), nmodels);
+	for (unsigned i = 0; i < nmodels; i++)
+		kprintf(" [%s %u]", (const char *)ui.model_name[i], ui.model_len[i]);
+	kprintf("\n");
 	return EXC->state == ENG_READY ? 0 : -6;
 }
 
@@ -370,6 +521,8 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 	}
 	q->gap_min_us = 0xffffffffu;
 	uint64_t t0 = ticks(), t_otg = t0, t_adsp = t0, t_sec = t0, t_st = t0, t_loop = t0, t_last_done = 0, t_first = 0;
+	uint64_t t_ui = t0;
+	ui_bypass = 0;
 	part_t0 = t0;
 	unsigned done_seen = 0;
 	uint32_t prefill = parts[k].inflight * cur_frames + PT_SLACK;
@@ -430,6 +583,33 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 			why = "PCM FAILED";
 			break;
 		}
+		if (ui.stop_req) {
+			q->stopped = 1;
+			break;
+		}
+		if ((int)ui.bypass != ui_bypass && parts[k].nam && eng_rc == 0) {	/* AMP / BYPASS tapped */
+			ui_bypass = (int)ui.bypass;
+			if (ui_bypass) {
+				route_engine = 0;
+			} else {
+				eng_in_head = EXC->in_tail;
+				EXC->in_head = eng_in_head;
+				eng_out_tail = EXC->out_head;
+				EXC->out_tail = eng_out_tail;
+				dsb();
+				route_engine = 1;
+			}
+			q->toggles++;
+		}
+		if (ms_since(t_ui) >= 20) {		/* levels for the UI core */
+			t_ui = ticks();
+			ui.in_pk = lv_in, ui.out_pk = lv_out, ui.limited = lv_lim, ui.gate_open = (uint32_t)gt.open;
+			lv_in = lv_out = lv_lim = 0;
+			ui.elapsed_ms = (uint32_t)ms_since(t0);
+			ui.glitches = glitches;
+			ui.dsp_lat_us = lat_last_us > 0 ? (uint32_t)lat_last_us : 0;
+			ui.eng_load_pm = (uint32_t)((uint64_t)EXC->blk_last_ticks * 1000000 / tick_hz());
+		}
 		if (ms_since(t_otg) >= 20) {
 			t_otg = ticks();
 			if (otg_poll(&og, PT_VBUS_MAX) != OTG_ON) {
@@ -467,7 +647,7 @@ static const char *stream_part(unsigned k, uint32_t ms, int *fatal)
 	pcm_active = 0;
 	q->sent = pcm.sent, q->completed = pcm.completed, q->status = pcm.status, q->failed = pcm.failed;
 	q->adm_default = pcm.adm_default, q->done = pcm.done;
-	q->why = why ? why : !pcm.done ? "TEARDOWN TIMEOUT" : "TIME";
+	q->why = why ? why : !pcm.done ? "TEARDOWN TIMEOUT" : q->stopped ? "STOP TAPPED" : "TIME";
 	if (!why && (!pcm.done || pcm.failed))
 		why = "PCM TEARDOWN";
 	if (nsec + 1 < PT_SECS) {			/* the next part starts on a new line of the table */
@@ -487,8 +667,16 @@ static int stage3p(void)
 		return 1;
 	for (unsigned i = 0; i < SWEET_PCM_SLOTS; i++)
 		memset(pcm_mem + i * SWEET_PCM_STRIDE, 0, SWEET_PCM_STRIDE);
-	eng_rc = eng_start("a2full.namb");
+	eng_rc = eng_start();
 	kprintf("%5lu ENGINE: START %d\n", edge_ms(), eng_rc);
+	/* touchscreen: clocks + I2C engine, L11C over RPMh, enable + reset, product id (touchdiag run 1) */
+	struct touch_info ti;
+	touch_rc = touch_prepare(&ti);
+	if (!touch_rc)
+		touch_rc = vrm_on("ldoc11", 3200, 7) ? -51 : touch_start(&ti);
+	kprintf("%5lu TOUCH: RC %d STAGE %d, PRODUCT %c%c%c%c FW %02x.%02x.%02x.%02x\n", edge_ms(), touch_rc, ti.stage,
+		ti.pid[0] ? ti.pid[0] : '-', ti.pid[1] ? ti.pid[1] : '-', ti.pid[2] ? ti.pid[2] : '-',
+		ti.pid[3] ? ti.pid[3] : '-', ti.fw[0], ti.fw[1], ti.fw[2], ti.fw[3]);
 	int u = out_up(PT_DIGITAL_DB, PT_ANALOG_VOL);
 	kprintf("%5lu OUTPUT: %d (0 = HEADPHONE PATH UP, PCM BUFFER MAPPED)\n", edge_ms(), u);
 	if (u)
@@ -512,8 +700,8 @@ static int stage3p(void)
 		goto out_off;
 	}
 	fb_color(C_YELLOW);
-	kprintf("%5lu >>> PHASE S: PLUG THE AB13X IN (GUITAR CONNECTED). WHEN THE SCREEN SAYS PLAY, PUT THE HEADPHONES ON "
-		"CAREFULLY AND PLAY FOR %u S (WAITING UP TO 120 S)\n", edge_ms(), PT_MS / 1000);
+	kprintf("%5lu >>> PHASE S: PLUG THE AB13X IN (GUITAR CONNECTED). WHEN THE AMP SCREEN APPEARS, PUT THE HEADPHONES "
+		"ON CAREFULLY AND PLAY; TAP STOP WHEN DONE (WAITING UP TO 120 S)\n", edge_ms());
 	fb_color(C_WHITE);
 	t = ticks();
 	while (ms_since(t) < 120000 && otg_poll(&og, PT_VBUS_MAX) == OTG_WAIT_SINK)
@@ -542,10 +730,32 @@ static int stage3p(void)
 	}
 
 	apr_hook = pt_apr_hook;
+	uint32_t part_ms = touch_rc ? PT_NOTOUCH_MS : PT_PART_MS;
 	fb_color(C_GREEN);
-	kprintf("%5lu >>> PLAY! %u S: %s%s\n", edge_ms(), PT_MS / 1000, parts[0].name,
-		parts[0].nam && eng_rc ? " - ENGINE NOT LOADED, CLEAN SOUND" : "");
+	kprintf("%5lu >>> PLAY! %s%s; %s\n", edge_ms(), parts[0].name,
+		parts[0].nam && eng_rc ? " - ENGINE NOT LOADED, CLEAN SOUND" : "",
+		touch_rc ? "NO TOUCH: STOPS AFTER 2 MIN" : "TAP STOP WHEN DONE");
 	fb_color(C_WHITE);
+	/* the UI core (cpu3) takes over the screen and the touchscreen */
+	{	/* keep the capture table across the reset */
+		static struct ui_shared keep;
+		memcpy(&keep, (const void *)&ui, sizeof(ui));
+		memset((void *)&ui, 0, sizeof(ui));
+		memcpy((void *)ui.model_name, keep.model_name, sizeof(ui.model_name));
+		memcpy((void *)ui.model_data, keep.model_data, sizeof(ui.model_data));
+		memcpy((void *)ui.model_len, keep.model_len, sizeof(ui.model_len));
+		ui.nmodels = keep.nmodels;
+		ui.model_idx = keep.model_idx;
+	}
+	ui.eng_ok = eng_rc == 0;
+	ui.touch_ok = touch_rc == 0;
+	ui.gain_db = 0, ui.gate_db = UI_GATE_DEF, ui.vol_db = 0;
+	ui.run = 1;
+	dsb();
+	uint32_t udummy;
+	ui_rc = probe_reads(UI_CORE, 0, 0, &udummy, 300) < 0 ? -1 : job_post(UI_CORE, ui_job, (void *)&ui) ? -2 : 0;
+	if (!ui_rc)
+		fb_mute(1);			/* console to the log only while the UI owns the screen */
 	sec[0].fifo_min = 0xffff;
 	for (unsigned k = 0; k < PT_PARTS && !fatal; k++) {
 		if (k) {
@@ -553,7 +763,7 @@ static int stage3p(void)
 			kprintf("%5lu >>> PART %u: %s\n", edge_ms(), k + 1, parts[k].name);
 			fb_color(C_WHITE);
 		}
-		const char *w = stream_part(k, PT_PART_MS, &fatal);
+		const char *w = stream_part(k, part_ms, &fatal);
 		if (w) {
 			why_end = w;
 			break;
@@ -561,7 +771,15 @@ static int stage3p(void)
 	}
 	apr_hook = 0;
 	pt.t_end = ticks();
-	if (fatal || strcmp(why_end, "TIME"))
+	ui.run = 0;				/* the UI finishes its pass and returns the screen */
+	dsb();
+	for (uint64_t tw = ticks(); !ui.exited && ui_rc == 0 && ms_since(tw) < 500;)
+		;
+	fb_mute(0);
+	fb_clear(C_BLACK);
+	if (ps[0].stopped)
+		why_end = "STOP TAPPED";
+	if (fatal || (strcmp(why_end, "TIME") && strcmp(why_end, "STOP TAPPED")))
 		rc = 8;
 	fsr = out_fault();
 host_off:
@@ -622,9 +840,26 @@ out_off:
 			(unsigned long)q->st_last_us, q->st_last_written_us);
 	}
 	rpc_line();
+	kprintf("CAPTURES: %u IN THE PAYLOAD; ENGINE LOADS %u, LAST STATUS %u, KIND %u, LAST LOAD %lu US; UI LOADS %u\n",
+		nmodels, EXC->loads, EXC->namb_status, EXC->kind,
+		(unsigned long)((uint64_t)EXC->load_ticks * 1000000 / tick_hz()), ui.model_loads);
+	kprintf("CONTROLS AT THE END: GAIN %d DB, GATE %d DB%s, VOL %d DB; GATE OPEN %u%% OF THE TIME\n", ui.gain_db,
+		ui.gate_db, ui.gate_db == UI_GATE_OFF ? " (OFF)" : "", ui.vol_db,
+		gt.samples ? (unsigned)((uint64_t)gt.open_samples * 100 / gt.samples) : 0);
+	kprintf("UI: CORE %u RC %d, STARTED %u EXITED %u, %u FRAMES, %u TAPS; TOUCH RC %d; %u AMP/BYPASS TOGGLES; %u GLITCHES\n",
+		UI_CORE, ui_rc, ui.started, ui.exited, ui.frames, ui.taps, touch_rc, ps[0].toggles, glitches);
+	{
+		const struct touch_stats *tsx = touch_stats();
+		kprintf("TOUCH: %u FRAMES, %u ERRORS (%u NACK, %u TIMEOUT, %u CHECKSUM), %u ABORTS\n", tsx->frames,
+			tsx->errors, tsx->nacks, tsx->timeouts, tsx->bad_sum, tsx->aborts);
+	}
+	kprintf("IRREGULAR SECONDS ONLY (PADDED/TRIMMED/LOST/SLOW LOOP); %u SECONDS IN TOTAL\n", nsec);
 	kprintf("PER SECOND: S PART FIFO-MIN FIFO-MAX IN-PEAK PKTS WRITES DONE PAD TRIM MAX-DONE-GAP-MS BAD LOOP-MAX-MS "
 		"OUT-PEAK\n");
-	for (unsigned i = 0; i <= nsec && i < PT_SECS; i++) {
+	for (unsigned i = 0, shown = 0; i <= nsec && i < PT_SECS && shown < 60; i++) {
+		if (!sec[i].pad && !sec[i].trim && !sec[i].bad && sec[i].loop_max_ms <= 4 && i + 1 < nsec)
+			continue;
+		shown++;
 		kprintf("P %2u %u %5u %5u %5u %4u %3u %3u %4u %4u %3u %3u %3u %5u\n", i, sec[i].part + 1,
 			sec[i].fifo_min == 0xffff ? 0 : sec[i].fifo_min, sec[i].fifo_max, sec[i].peak_in, sec[i].pkts,
 			sec[i].writes, sec[i].done, sec[i].pad, sec[i].trim, sec[i].gap_max_ms, sec[i].bad,

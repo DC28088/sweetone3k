@@ -804,3 +804,82 @@ RESULT: TOUCH WORKS: 2074 FRAMES, 40 TOUCH-DOWNS, UP TO 10 FINGERS; 0 ERRORS (0 
 - USER: "it drew where I touched", "touch is working fine". Coordinates match the 1080 x 2400 framebuffer as is.
 - Our own power-up works from a cold ABL handoff (ios-sweet's driver only worked while a previous OS had left the
   chip running): the I2C engine came up with ABL's SE firmware (proto 3, 32-bit FIFOs), no GSI/DMA needed.
+
+## 2026-12-02: M5c UI run 1: touch UI on cpu3 (AMP/BYPASS, meters, STOP) over the NAM passthrough, ~4 min
+
+Image `b7952917…`: the passthrough default + touchscreen (bring-up before the PC is unplugged) + the UI on cpu3
+(MMU off like cpu0; `apps/audiodiag/ui.c`): model card, AMP/BYPASS button (re-routes samples live), IN/OUT meters
+(-48..0 dBFS, peak hold, LIMIT lamp), status (time, DSP latency, engine load, glitches), STOP (ends the session;
+at most 30 min). cpu0 publishes peaks every 20 ms through `struct ui_shared`; the console is muted while the UI
+owns the screen. OBSERVED:
+
+```text
+17685 TOUCH: RC 0 STAGE 6, PRODUCT 9896 FW 03.02.00.0c
+PASSTHROUGH: RC 0, END BECAUSE STOP TAPPED; ...; OTG: VBUS ON 237476 MS, OFF BECAUSE STOP TAPPED, RESTORED YES
+CAPTURE: ... 236408 PACKETS (200 SKIPPED, 5 ZERO-LENGTH, 0 BAD) ...
+ENGINE (A2-FULL ON CPU6): 217716 BLOCKS OF 48, PER BLOCK MEAN 441 US MAX 460 US (BUDGET 1000 US), 0 CLIPPED, 0 INPUT OVERRUNS
+PART 1 (NAM A2-FULL, 2.5 MS PERIODS): END STOP TAPPED; ... SENT 94477 COMPLETED 94477; 236186 MS STREAMED
+PART 1: GAIN X1024/256, 94477 WRITES, 528 PADDED, 408 TRIMMED, 26643 LIMITED; DSP PIPELINE MEAN 7802 US
+UI: CORE 3 RC 0, STARTED 1 EXITED 1, 7005 FRAMES, 9 TAPS; TOUCH RC 0; 6 AMP/BYPASS TOGGLES; 13 GLITCHES
+TOUCH: 90 FRAMES, 0 ERRORS (0 NACK, 0 TIMEOUT, 0 CHECKSUM), 0 ABORTS
+```
+
+- The UI core redraws at ~30 Hz without disturbing the audio core (main loop at most 2-4 ms per pass).
+- Glitches cluster at the AMP/BYPASS toggles (seconds 40-65): switching re-points the FIFO feed (engine ring vs
+  direct), so each toggle pads or trims once. A crossfade would hide it.
+- Sessions now end on STOP; VBUS was on for 237 s and was restored.
+
+## 2026-12-02: M5c UI run 2: noise gate + GAIN/GATE/VOL controls, 8.3 min session
+
+Image `54bbc55a…`: UI run 1 + (USER after run 1: "too much static noise", "also give me gain control") a noise
+gate on the raw input (10 ms mean-|x| envelope, open above the threshold, close 4 dB lower after 60 ms, 1 ms
+attack, 100 ms release; default -46 dBFS from the measured floor: muted strings -52 dBFS mean, playing p10 -41;
+checked offline on usbhost-5.wav: muted part gated, sustained open E kept), GAIN (drive into the model, -12..+24 dB)
+and VOL (output before the limiter, -24..+12 dB) as -/+ rows on the screen; GATE lamp. OBSERVED:
+
+```text
+PASSTHROUGH: RC 0, END BECAUSE STOP TAPPED; ... OTG: VBUS ON 499631 MS, OFF BECAUSE STOP TAPPED, RESTORED YES
+CAPTURE: ... 498578 PACKETS (200 SKIPPED, 4 ZERO-LENGTH, 0 BAD) ...
+ENGINE (A2-FULL ON CPU6): 370415 BLOCKS OF 48, PER BLOCK MEAN 441 US MAX 460 US (BUDGET 1000 US), 0 CLIPPED, 0 INPUT OVERRUNS
+PART 1: GAIN X1024/256, 199345 WRITES, 408 PADDED, 240 TRIMMED, 2395478 LIMITED; DSP PIPELINE MEAN 7802 US
+CONTROLS AT THE END: GAIN 18 DB, GATE -44 DB, VOL 3 DB; GATE OPEN 93% OF THE TIME
+UI: CORE 3 RC 0, STARTED 1 EXITED 1, 14748 FRAMES, 231 TAPS; TOUCH RC 0; 4 AMP/BYPASS TOGGLES; 9 GLITCHES
+TOUCH: 3043 FRAMES, 0 ERRORS (0 NACK, 0 TIMEOUT, 0 CHECKSUM), 0 ABORTS
+```
+
+- The USER settled on +18 dB drive, gate -44 dB, +3 dB output; at those settings ~10 % of output samples were in
+  the soft limiter (compression at loud moments).
+- 8.3 min without a lost packet; 9 glitches (start-up and the AMP/BYPASS toggles).
+
+## 2026-12-03: M5c models run 1: capture selector, first TONE3000 capture of the user's (VOX AC30), 6.1 min
+
+Image `c0d9df06…`: UI run 2 + capture selector on the model card (‹ / ›; the UI core stages the `.namb` in
+non-cacheable memory, the engine core loads it into the A2-Full or A2-Lite engine by its shape and prewarms it;
+a failed load keeps the previous capture), A2-Lite engine linked next to A2-Full, the user's captures from
+`local/models/` first in the payload, smoother gate (150 ms hold, exponential release, -40 dB after ~400 ms), the
+model name shrinks to fit. New `tools/nam2namb.py`: A2 `.nam` (also SlimmableContainer) -> `.namb`, model block
+from upstream's example of the same size after checking every architecture field; it rebuilds upstream's
+`a2full.namb` / `a2lite.namb` byte for byte from their own weights and metadata. The user's
+"1964 VOX AC30 Top Boost Super Twin - Edge of Breakup - A2" (TONE3000, amalgamaudio) holds an A2-Lite and an
+A2-Full submodel; both converted. Host render of `usbhost-5.wav` (+18 dB): no NaN, Full/Lite correlation 0.993,
+-12.6 dBFS RMS (upstream example -14.9). OBSERVED:
+
+```text
+17361 ENGINE CPU6: STATE 2 ERR 0 NAMB 0 KIND 1 (12146 WEIGHTS), LOAD 67097 US, 70 MS AFTER THE START; 4 CAPTURES: [VOX-AC30-EDGE-FULL 49080] [VOX-AC30-EDGE-LITE 7980] [A2-FULL EXAMPLE 49080] [A2-LITE EXAMPLE 7980]
+PASSTHROUGH: RC 8, END BECAUSE SINK DETACHED; ...; OTG: VBUS ON 368398 MS, OFF BECAUSE SINK DETACHED, RESTORED YES
+CAPTURE: ... 367416 PACKETS (200 SKIPPED, 35 ZERO-LENGTH, 31 BAD), 17624880 SAMPLES IN, 0 FIFO OVERFLOW
+ENGINE (A2-FULL ON CPU6): 364248 BLOCKS OF 48, PER BLOCK MEAN 281 US MAX 459 US (BUDGET 1000 US), 0 CLIPPED, 0 INPUT OVERRUNS
+PART 1: GAIN X1024/256, 146881 WRITES, 23016 PADDED, 22128 TRIMMED, 474684 LIMITED; ...
+CAPTURES: 4 IN THE PAYLOAD; ENGINE LOADS 13, LAST STATUS 0, KIND 1, LAST LOAD 67091 US; UI LOADS 12
+CONTROLS AT THE END: GAIN -12 DB, GATE -58 DB, VOL 0 DB; GATE OPEN 94% OF THE TIME
+UI: CORE 3 RC 0, STARTED 1 EXITED 1, 10875 FRAMES, 52 TAPS; TOUCH RC 0; 2 AMP/BYPASS TOGGLES; 322 GLITCHES
+```
+
+- USER: "its perfect.. the only issue is the noise from the typec (the noise was still present even after
+  disconnecting the guitar jack)". So the remaining hiss/noise comes from the AB13X / USB-C side, not the guitar
+  or its cable (cause not yet measured: AB13X front end, or VBUS/ground noise from our OTG supply, are guesses).
+- 12 switches, all loaded (status 0) in ~67 ms (prewarm). Each switch shows in the per-second table as ~3100 frames
+  padded then ~3100 trimmed: the output held its last sample during the load, then the engine played the input that
+  had piled up. These account for the glitch count; the 31 bad packets are all in the last second (unplug).
+- Fix built, NOT yet run (image after `c0d9df06`): after a load the engine skips the piled-up input; a gap fades the
+  held sample out (x31/32 per frame) and the audio after it fades in over 5 ms.

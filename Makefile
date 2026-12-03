@@ -78,6 +78,7 @@ ET      := $(BUILD)/enginetest
 # -mcpu=cortex-a76), block hint and max block 48. Third-party code is not built with -Werror.
 FPCFLAGS := $(filter-out -mgeneral-regs-only -O2 -Werror,$(CFLAGS)) -O3 -mcpu=cortex-a76 -ffast-math \
 	-DNAM_A2FULL_MAX_BUFFER_SIZE=48 -DNAM_A2FULL_BLOCK_HINT=48 \
+	-DNAM_A2LITE_MAX_BUFFER_SIZE=48 -DNAM_A2LITE_BLOCK_HINT=48 -I$(ENGINE)/engines/cortex-a76/a2lite \
 	-Ilibc-min/include -I$(ENGINE)/engines/cortex-a76/a2full -I$(ENGINE)/namb
 ET_PLAT_SRC := $(PLATFORM_SRC)
 ET_FP_SRC   := apps/enginetest/main.c $(ENGINE)/engines/cortex-a76/a2full/nam_a2full.c $(ENGINE)/namb/namb_reader.c
@@ -134,7 +135,8 @@ SNS_SPECS    = $(foreach f,$(SNS_ETC),$(patsubst $(SNS_DIR)/etc/sensors/%,s/%,$(
 	$(foreach f,$(SNS_LIB),$(patsubst $(SNS_DIR)/lib/rfsa/adsp/%,d/%,$(f))=$(f))
 # NAM captures (.namb, A2-Full/A2-Lite): upstream's example as "a2full.namb", the user's own from local/models as "m/X".
 MODELS       = $(sort $(wildcard local/models/*.namb))
-MODEL_SPECS  = a2full.namb=$(ENGINE)/weights/a2full.namb $(foreach f,$(MODELS),m/$(notdir $(f))=$(f))
+MODEL_SPECS  = a2full.namb=$(ENGINE)/weights/a2full.namb a2lite.namb=$(ENGINE)/weights/a2lite.namb \
+	$(foreach f,$(MODELS),m/$(notdir $(f))=$(f))
 
 $(AD)/start.o: boot/start.S
 	@mkdir -p $(dir $@)
@@ -151,7 +153,8 @@ $(AD)/Image: $(AD)/image.elf
 	$(OBJCOPY) -O binary $< $@
 	truncate -s $$(( 0x$$($(NM) $< | awk '$$3=="_end"{print $$1}') )) $@
 
-$(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES) $(SNS_ETC) $(SNS_LIB) $(ENGINE)/weights/a2full.namb $(MODELS)
+$(AD)/payload.bin: tools/mkpayload.py $(ADSP_FILES) $(SNS_ETC) $(SNS_LIB) $(ENGINE)/weights/a2full.namb \
+	$(ENGINE)/weights/a2lite.namb $(MODELS)
 	@test -f $(ADSP_FW)/adsp.mdt || { echo "error: $(ADSP_FW)/adsp.mdt missing (ADSP firmware, local only)" >&2; exit 1; }
 	@test -d $(SNS_DIR)/etc/sensors || echo "warning: $(SNS_DIR) missing: no sensor files, the ADSP's sensor PD will kill it after ~40 s" >&2
 	@mkdir -p $(dir $@)
@@ -164,9 +167,10 @@ $(AD)/boot.img: $(AD)/Image $(AD)/payload.bin
 
 # ---- passthru (M5c): audiodiag stages 1-3a + AB13X capture (VBUS, xHCI) -> headphones; same ADSP payload ----
 PT          := $(BUILD)/passthru
-PT_SRC      := $(AD_SRC) platform/xhci.c platform/otg.c
+PT_SRC      := $(AD_SRC) platform/xhci.c platform/otg.c platform/touch.c apps/audiodiag/ui.c
 # the NAM engine core's code: FP/NEON, A76 tuning (runs on cpu6 only)
-PT_FP_SRC   := apps/audiodiag/engine.c $(ENGINE)/engines/cortex-a76/a2full/nam_a2full.c $(ENGINE)/namb/namb_reader.c
+PT_FP_SRC   := apps/audiodiag/engine.c $(ENGINE)/engines/cortex-a76/a2full/nam_a2full.c \
+	$(ENGINE)/engines/cortex-a76/a2lite/nam_a2lite.c $(ENGINE)/namb/namb_reader.c
 PT_OBJ      := $(PT)/start.o $(patsubst %.c,$(PT)/%.o,$(PT_SRC)) $(patsubst %.c,$(PT)/%.o,$(PT_FP_SRC))
 PTFLAGS     := -DAUDIODIAG_PASSTHRU=1 -DSPMI_ALLOW_OTG=1
 
@@ -182,7 +186,7 @@ $(PT)/apps/audiodiag/engine.o: apps/audiodiag/engine.c apps/audiodiag/engine.h
 $(filter-out $(PT)/apps/%,$(patsubst %.c,$(PT)/%.o,$(PT_FP_SRC))): $(PT)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(FPCFLAGS) -c $< -o $@
-$(PT)/apps/audiodiag/main.o: apps/audiodiag/passthru.c apps/audiodiag/engine.h
+$(PT)/apps/audiodiag/main.o: apps/audiodiag/passthru.c apps/audiodiag/engine.h apps/audiodiag/ui.h
 
 $(PT)/image.elf: $(PT_OBJ) boot/link.ld
 	$(CC) $(CFLAGS) $(LDFLAGS) $(PT_OBJ) -o $@
@@ -209,6 +213,10 @@ test-host:
 		-o $(BUILD)/host/host_fb tests/host_fb.c platform/fb.c
 	$(BUILD)/host/host_fb $(BUILD)/host/fb.raw
 	$(PYTHON) -I tools/raw2png.py $(BUILD)/host/fb.raw $(BUILD)/host/fb.png
+	gcc -O1 -Wall -Wextra -Werror -include $(BUILD)/host/hostfb.h -DFB_BASE='((uintptr_t)host_fb)' -DUI_HOST \
+		-o $(BUILD)/host/host_ui tests/host_ui.c platform/fb.c apps/audiodiag/ui.c
+	$(BUILD)/host/host_ui $(BUILD)/host/ui.raw
+	$(PYTHON) -I tools/raw2png.py $(BUILD)/host/ui.raw $(BUILD)/host/ui.png
 	gcc -std=c99 -O1 -Wall -Wextra -Werror -Iaudio -o $(BUILD)/host/test_sweet_pcm \
 		tests/test_sweet_pcm.c audio/sweet_pcm.c audio/sweet_apr.c
 	$(BUILD)/host/test_sweet_pcm

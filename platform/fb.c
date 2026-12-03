@@ -152,9 +152,69 @@ static void newline(void)
 		draw(cur_row, c, ' ');
 }
 
+/* While muted (a UI owns the screen), console output goes to the log ring only. */
+static volatile int muted;
+void fb_mute(int on) { muted = on; }
+
+void fb_fill(unsigned x, unsigned y, unsigned w, unsigned h, uint32_t color)
+{
+	if (x >= FB_W || y >= FB_H)
+		return;
+	if (x + w > FB_W)
+		w = FB_W - x;
+	if (y + h > FB_H)
+		h = FB_H - y;
+	uint64_t v2 = ((uint64_t)color << 32) | color;
+	for (unsigned r = 0; r < h; r++) {
+		volatile uint32_t *p = px(x, y + r);
+		unsigned n = w;
+		if (n && ((uintptr_t)p & 4)) {
+			*p++ = color;
+			n--;
+		}
+		volatile uint64_t *q = (volatile uint64_t *)p;
+		for (; n >= 2; n -= 2)
+			*q++ = v2;
+		if (n)
+			*(volatile uint32_t *)q = color;
+	}
+}
+
+/* Text at a pixel position, each glyph cell 6 x 9 font pixels of scale x scale; bg filled behind it. Independent
+ * of the console (any core may call it, one at a time). Returns the x after the last glyph. */
+unsigned fb_text(unsigned x, unsigned y, unsigned scale, uint32_t fg, uint32_t bg, const char *str)
+{
+	for (; *str; str++, x += 6 * scale) {
+		if (x + 6 * scale > FB_W)
+			break;
+		fb_fill(x, y, 6 * scale, 9 * scale, bg);
+		int g = glyph_index(*str);
+		for (unsigned gy = 0; gy < 7; gy++) {
+			unsigned run = 0, start = 0;
+			for (unsigned gx = 0; gx <= 5; gx++) {	/* draw runs of set pixels as rectangles */
+				int on = gx < 5 && font[g][gy][gx] == '#';
+				if (on && !run)
+					start = gx;
+				if (on)
+					run++;
+				else if (run) {
+					fb_fill(x + (start + 1) * scale, y + (gy + 1) * scale, run * scale, scale, fg);
+					run = 0;
+				}
+			}
+		}
+	}
+	return x;
+}
+
 void fb_putc(char c)
 {
 	log_ring[log_pos++ % LOG_RING] = c;
+	if (muted) {
+		if (c == '\n')
+			usbnet_poll();
+		return;
+	}
 	if (c == '\n') {
 		newline();
 		usbnet_poll();
